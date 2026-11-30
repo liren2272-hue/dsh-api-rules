@@ -1,6 +1,103 @@
 # 更新日志
 
 
+### 修复：动态上游卡片输入框无法填入内容（intern-ai / tongji）
+
+设置面板里动态上游卡片的 API Key 与地址输入框点进去填不进内容、也没有密码黑点，
+保存按钮始终不可用。根因是 `snapshotOf(id)` 返回的 `saved[id]` 在 `load()` 构造时
+用的是 `map[r.id] = { configured, ... }`，**不含 `id` 字段**；卡片 field 的 `onFocus`
+却调用 `upBegin(snap)`，内部 `setUpEditId(snap.id)` 拿到 `undefined`，于是 `upEditing`
+恒为 `false`，API Key 输入框的 `value` 被锁死为 `''`（无黑点），地址框永远回落旧 URL。
+上一轮 `test/upstream-inline-key-edit.test.mjs` 全绿却漏掉此 bug，是因为它构造的 route
+带了 id、且只断言 `upDraft.apiKey` 被写入——那条路径即使 `upEditing=false` 也会写。
+
+- 两端（源码 `lib/client/index.js` + 打包 `lib/client.js`）：`upBegin` 改为接收 `id` 字符串，
+  `clearError(id)` / `setUpEditId(id)` 直接用它；两个 field 的 `onFocus` 由 `() => upBegin(snap)`
+  改为 `() => upBegin(id)`。并加防护 `if (upEditId !== id) setUpDraft(...)`，同一卡片内切换
+  字段不再清空已填内容，依赖数组补 `upEditId`。
+- 新增 `test/dynamic-card-input.test.mjs`：route 带 id、组件内部快照无 id（精确复现真实结构），
+  模拟 focus → 逐字 onChange → 断言输入框 `props.value` 确实显示 `sk-new-abc123` 与
+  `https://new.example.com/v1`；负向对照还原 `upBegin(snap.id)` 后断言变红（`value=""`），
+  证明测试有效。
+## 1.0.60 — 2026-11-30
+
+### 压缩权接管层：按包名停用 + 多次补扫（bili 独占 compress）
+
+宿主自带的 `compaction-basic` / `command-compact` / `tool-result-pruner` 会与 bili 的压缩链路打架：
+bili 拒绝 DSH 的原生压缩调用（422 `dsh_compaction_refused`），而 DSH 的 `compactionRetries: 1`
+会在每步 `agent/pre-step` 再打一次，结果是一步被拒两次、还伴随 `compaction/prune` 剪枝。
+
+**修复** `lib/compaction-layer.mjs`：
+
+- 匹配从「精确包名」改成「包名归一化」：`@scope/pkg/sub` 与带版本的写法都归一成 `@scope/pkg`，
+  `options.name` 缺失时退到 `options.id`；同一个包在 bundle / preset / profile 三层的多份 entry
+  （id 形如 `preset-standard:compaction:compaction-basic-disabled`）全部命中，不再只停掉其中一份。
+- `entry.disabled` 改为直接读宿主的 getter（会向上找父 entry），已停用的行不再重复 update。
+- 除启动扫一遍外，追加 `internal/config` 钩子与 `1500/5000/15000/30000ms` 四次补扫，
+  覆盖 preset 异步注册、apply 跑完时行还不存在的情况；全部幂等，重复日志按 id 去重。
+- 新增 `disableDshCompaction` 配置键（默认开，设 false 完全关闭本层）。
+### 修复：动态上游（intern-ai / tongji）API Key 无法修改
+
+设置面板里动态上游卡片的 API Key 输入框改了不生效，「留空则不修改」永远按空值处理：
+
+- `field()` 的 `onChange` 固定写 `setDraft(id, { [key]: ... })`，但动态上游编辑态在 `upDraft`，
+  输入根本没进编辑草稿，保存按钮也不点亮。改成 `onFocus` 存在时走 `upField(key, value)`。
+- `onSaveUpstream` 的 key 校验写反：`if (!keepKey && ...)` 表示「填了新 key 就报错」，
+  改成 `if (!apiKey && !keepKey && ...)`，与新增分支一致。
+
+两端（源码 `lib/client/index.js` 与打包 `lib/client.js`）同步；新增
+`test/upstream-inline-key-edit.test.mjs` 端到端回归（focus → change → Save → POST 带新 key），
+并用还原补丁的负例证明断言会红。
+
+### 修复：透传上游（intern-ai / tongji）填新 key 不生效
+
+intern-ai / tongji 是 `passthroughAuth:true` 透传上游，密钥真源在 DSH 凭据
+（`INTERN_AI_API_KEY` / `TONGJI_API_KEY`），不在 `upstreams.json`。卡片里填的新 key
+虽写进文件，但运行时 `normalizeRoute` 会丢弃它、改用 DSH 原始 Authorization，
+于是用户看到「换了 key 还是不生效」。
+
+- `lib/index.mjs` 的 upstreamsHandler POST 分支：透传上游且用户填了新 key（非
+  `apiKeyKeep`）时，调用 `live.credentials.set(apiKeyEnv, apiKey)` 同步更新凭据，
+  结果以 `credentialUpdate` 随响应回传（服务未就绪只记失败，不阻断保存）。
+- 两端前端（源码 `lib/client/index.js` + 打包 `lib/client.js`）保存成功提示并入
+  `credentialUpdate` 成功/失败文案，新增 `up.credentialUpdated` / `up.credentialFailed`。
+- 新增 `test/passthrough-key-credential-sync.test.mjs` 回归：正例校验 `credentials.set`
+  收到正确 ref/value、响应回传 `credentialUpdate.ok`；负例覆盖凭据抛错、非透传、
+  留空 key 三条不写路径；并用移除补丁块的负向对照证明断言会红。
+
+### 机制级根治：透传上游填 key 立即生效（所有新增 API 统一适用）
+
+上一轮「同步 DSH 凭据」方案没能根治 intern-ai：真正决定上游鉴权头的是 `lib/proxy.mjs` 的优先级 ——
+chat / 模型发现 / 转写一律优先用「DSH 核心按 `apiKeyEnv` 从它自己凭据解析后送来的 Authorization」，
+用户在卡片里填、已写进 `upstreams.json`（→ `route.apiKey`）的 key 只是永不命中的 fallback。
+凭据不同源时（模型页那套 vs 插件拿到的 `credentials` 服务），同步写了凭据也不生效。
+
+改为「插件直接存真实密钥」，从机制上根治：
+
+- `lib/proxy.mjs` 新增 `storedApiKeyAuthorization(route)`：透传路由的 `apiKey` 只要不是占位值
+  `sk-passthrough-placeholder`，就直接拿它生成 `Bearer` 鉴权头；chat 的 `authHeaders`、模型发现、转写
+  三处统一改为「真实 key 优先，否则回落原凭据」。
+- 占位/空值时行为不变，兼容「只在 DSH 模型页设凭据、插件里没填 key」的老配置。
+- 机制层改动：以后任意新增的透传 API 只要在卡片里填 key 就立即生效，无需为每个上游单独打补丁。
+- 新增 `test/passthrough-stored-key.test.mjs` 机制级回归（13 断言全过）：正例证明 `/models` 与 chat 打到
+  上游的是用户新 key 而非核心旧 key，兼容例证明占位时仍回落、非透传路由不受影响；并以禁用该逻辑的
+  负向对照证明 4 个断言会红。
+
+## 1.0.59 — 2026-11-29
+
+### 新增：原始 SSE 帧诊断日志（默认关闭）
+
+sensenova 在 PTC 长任务里偶发「只有思考、没有正文也没有工具调用」就收尾。直连网关重放无法稳定复现，
+而 DSH 桌面端不落盘插件日志，导致「到底是上游早停、本层丢帧，还是续推没接上」三种可能无法区分。
+
+**新增** 环境变量 `API_RULES_SSE_DUMP=<文件路径>`：设置后把每一轮的原始帧逐行写入该文件。
+
+- `in`：从上游读到的每一帧；`out`：真正写给客户端的每一帧；`mark`：`main-stream-end` /
+  `continuation-start` / `continuation-end` / `normal-end` 阶段标记（含 `sawContent`、`sawToolCall`、
+  `sawFinishReason`、帧数）。
+- `out` 通过在 `pipeStream` 入口包一层 `response.write` / `response.end` 记录，覆盖全部写回分支——
+  逐处埋点的写法实测会漏掉正常 chunk（dump 里只有 `in` 没有 `out`）。
+- 未设置该环境变量时钩子立即 `return`，零开销、不落盘；日志里不含密钥（只记帧体）。
 ## 1.0.58 — 2026-11-27
 
 ### raccoon（sensenova）早停续推：修「一句话就结束对话」

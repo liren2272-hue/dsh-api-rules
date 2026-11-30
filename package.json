@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-api-rules",
-  "version": "1.0.58",
+  "version": "1.0.60",
   "icon": "./icon.svg",
   "private": true,
   "type": "module",
