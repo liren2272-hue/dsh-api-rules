@@ -111,23 +111,6 @@ const FORBIDDEN = [
   // switchable，见 lib/rules/minimax2api.mjs:29-38），thinking 入参对它无意义，
   // 所以 cordis.patch.yml 不给它声明 reasoningEfforts；列在这里把「故意不声明」固化下来。
   'minimax2api/minimax-agent',
-  // qoder2api-hub/<display-name>：换到 EchoPing07/Qoder-2API-Go 单端口桥（vendor/qoder2api-go/）。
-  // 13 个 display-name 模型（models/models.go DefaultModelMap）；bridge 对 reasoning_effort 是
-  // verbatim 透传、不过滤，具体某模型接不接受 efforts 由上游决定 -> 保守全部进 FORBIDDEN，
-  // 避免 UNSUPPORTED_REASONING_EFFORT。该路由 NO rules，选择器不出现档位菜单。
-  'qoder2api-hub/Qwen3.8-Max',
-  'qoder2api-hub/Qwen3.8-Flash',
-  'qoder2api-hub/Qwen3.7-Max',
-  'qoder2api-hub/Qwen3.7-Plus',
-  'qoder2api-hub/Qwen3.7-Flash',
-  'qoder2api-hub/DeepSeek-V4-Pro',
-  'qoder2api-hub/DeepSeek-Flash',
-  'qoder2api-hub/GLM-5.3',
-  'qoder2api-hub/GLM-5.3-Flash',
-  'qoder2api-hub/GLM-5.2',
-  'qoder2api-hub/Kimi-K3',
-  'qoder2api-hub/Kimi-K2.8-Preview',
-  'qoder2api-hub/MiniMax-M2.7',
   // trae2api-hub/trae:DeepSeek-V4-Flash-Official：Go 桥实测 /v1/models，上游不下发 reasoning_efforts → 无思考配置
   'trae2api-hub/trae:DeepSeek-V4-Flash-Official',
   // trae2api-hub/trae:DeepSeek-V4-Pro-Official：Go 桥实测 /v1/models，上游不下发 reasoning_efforts → 无思考配置

@@ -17,7 +17,7 @@
 import { createServer } from 'node:http'
 import { createProxy } from '../lib/proxy.mjs'
 import { RuleRegistry } from '../lib/registry.mjs'
-import { qoderRules } from '../lib/rules/qoder.mjs'
+import { clineRules } from '../lib/rules/cline.mjs'
 
 let failures = 0
 let passes = 0
@@ -73,16 +73,16 @@ async function startStub(mode) {
 
 async function drive(upstream) {
   const registry = new RuleRegistry()
-  registry.register(qoderRules)
+  registry.register(clineRules)
   const proxy = createProxy({
     port: 0,
     registry,
     routes: [{
-      id: 'qoder2api-hub',
+      id: 'cline-test',
       default: true,
       upstream: 'http://127.0.0.1:' + upstream.port + '/v1',
       apiKey: 'sk-test',
-      rules: ['qoder2api-hub'],
+      rules: ['cline'],
       models: [{ id: 'QoDuck', maxTokens: 4096 }],
     }],
   })

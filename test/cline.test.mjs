@@ -169,7 +169,7 @@ async function withHealthServer(handler) {
 // 根因：cline2api 免费模型重思考，思考放在 delta.reasoning（框架只认
 // reasoning_content）；上游常把流掐在纯思考阶段，旧包 ensureFinishReason()
 // 恒 true → pipeStream 补合成 finish_reason:'stop' → 客户端把思考草稿
-// 当成一次干净完成的回答。修复 = 与 loomy/qoder 同族的六钩子 + 镜像语义。
+// 当成一次干净完成的回答。修复 = 同族的六钩子 + 镜像语义。
 //
 // 这一段同时是负向对照的判据：把旧版 cline.mjs 装回时，下面这些断言
 // 必须干净 FAIL（旧版缺 5 个钩子、normalizeDelta 不镜像、ensureFinishReason

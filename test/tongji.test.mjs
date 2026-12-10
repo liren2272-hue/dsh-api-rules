@@ -262,7 +262,7 @@ section('规则包元数据')
 equal('包名是 tongji', tongjiRules.name, 'tongji')
 equal('并发常量挂在包上', tongjiRules.concurrency, 3)
 check('非 chat 模型清单含 Image/Whisper/Embedding/Reranker',
-  ['MiniMax-H3-Image', 'Whisper', 'Qwen3-Embedding', 'Qwen3-Reranker'].every((id) => NON_CHAT_MODELS.has(id)),
+  ['MiniMax-H3-Image', 'Whisper', 'Qwen3-Embedding', 'Qwen3-Reranker', 'SenseNova-U1.6'].every((id) => NON_CHAT_MODELS.has(id)),
   JSON.stringify([...NON_CHAT_MODELS]))
 check('DeepSeek 不在非 chat 清单里', NON_CHAT_MODELS.has('DeepSeek-V4.1-Flash') === false)
 // streamAbortFrame 必须带 meta 守卫：正常结束/有正文/有工具调用一律不给错误帧

@@ -8,7 +8,7 @@
  *     thinking 布尔开关翻译**（off/none/disabled/minimal/false/0 → false；low/medium/high/
  *     xhigh/max → true；没带档位时不动 thinking，让上游默认生效）。
  *  3. supportsImages() = true（图片原样透传，由 provider 的 input 声明控制）。
- *  4. 可重试判定：408/429/500/502/503/504 → true；400 确定性失败 → false（与 qoder/loomy 同构）。
+ *  4. 可重试判定：408/429/500/502/503/504 → true；400 确定性失败 → false（各规则包同构）。
  *  5. 流内/HTTP 200 业务错误翻译（translateBusinessError / statusForError）：订阅→503、
  *     无账号→503、过载→503（带 code 时保留）、模型非法→400、上游断流→502。
  *  6. 思考阶段断流兜底（ensureFinishReason + streamAbortFrame）：只发过 reasoning_content、
@@ -163,7 +163,7 @@ function equal(name, actual, expected) {
   check('minimax 无 max 字段时不补', !('max_tokens' in body))
 }
 
-// ------------------------------------------------- 裸 tools 参数补壳（防御性，与 loomy/qoder 同款）
+// ------------------------------------------------- 裸 tools 参数补壳（防御性）
 function flatTool(name, withType = true) {
   const params = {
     listPath: { type: 'string', description: 'url list file' },

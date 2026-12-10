@@ -22,6 +22,13 @@
               - codearts
             concurrency: 3
             sessionHoldMs: 60000
+            # 2026-12-01 修复「思考中被 TimeoutError: The operation was aborted due to timeout 打断」：
+            # 本路由此前没写 timeoutMs，走 lib/proxy.mjs:36 的 UPSTREAM_TIMEOUT_MS=120_000 默认值，
+            # 而 proxy.mjs:738 把 AbortSignal.timeout 同时套在 fetch 与响应体流上——思考（只吐
+            # delta.reasoning、正文一帧未出）一旦超过 120s，pipeStream 的 reader.read() 就被掐断，
+            # isThinkingAbort() 命中后先静默重发一次，再超时才补一帧断流错误。
+            # 参照 cline（:157）同因同解，这里给到 600000（10 分钟）。
+            timeoutMs: 600000
             # 上游探测失败时 /v1/models 的回落清单，同时给规则 1/3 提供元数据。
             # 没写 supportsImages 的模型按纯文本处理（规则 3 的保守方向）。
             models:
@@ -91,6 +98,9 @@
               - officeace
             concurrency: 4
             sessionHoldMs: 60000
+            # 2026-12-01 同 codearts/cline：不写就吃 UPSTREAM_TIMEOUT_MS=120_000，思考超 120s 被掐断。
+            # 本路由经回环转发到 officeace2api :7864，长思考同样会中招，给到 600000（10 分钟）。
+            timeoutMs: 600000
             # 模型清单（实测自本机 officeace2api :7864 /v1/models；仓库文档里的
             # officeace-llm-* 命名已废弃，当前真实 id 见下）。7864 在线时这些即
             # 可直接拉取；离线时作为回显示项。
@@ -150,7 +160,7 @@
             # AbortSignal.timeout 同时套在 fetch 与响应体流上，思考一旦超过 120s，pipeStream 的
             # reader.read() 就被掐断，catch 分支问 streamAbortFrame 补一帧「思考阶段断流」，
             # 用户看到的就是这句报错（真实原因=规则层超时，不是网关吞帧）。对比 loomy=3600000、
-            # qoder=300000，这里给到 600000（10 分钟）：实测 .cline-request-logs.json 里有
+            # 这里给到 600000（10 分钟）：实测 .cline-request-logs.json 里有
             # durationMs=420796（≈7 分钟）的合法长思考，600s 覆盖它又不至于把真挂起的账号池
             # 无限拖着。仅放大单次流预算，不改 maxAttempts——连接期重试仍由 cline 包的 6 次
             # 退避负责；流已开（pipeStream 读响应体）阶段的掐断本就不可重试，放大预算即可。
