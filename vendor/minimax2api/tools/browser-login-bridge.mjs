@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 /**
- * Browser login bridge for MiniMax Agent.
+ * Browser login bridge for MiniMax Agent & MiniMax Code web.
  *
- * MiniMax Agent (agent.minimax.io / agent.minimaxi.com) has no OAuth polling
- * endpoint: the login product is a JWT that the site keeps in localStorage
- * under the `_token` key. This process starts a *headful* Chrome on a private
+ * MiniMax Agent (agent.minimax.io / agent.minimaxi.com) and MiniMax Code web
+ * (code.minimax.io / code.minimax.cn) have no polling endpoint that yields a
+ * usable JWT: the login product is a JWT that the site keeps under `_token`.
+ * Agent stores it in localStorage; Code web receives it as the `_token` cookie
+ * from the server-side /auth/callback exchange and then copies it into
+ * localStorage on boot. This process starts a *headful* Chrome on a private
  * profile, opens the target site, lets the operator log in by hand, and polls
- * `localStorage._token` over the Chrome DevTools Protocol. Once the token
- * appears it is handed back to the caller.
+ * `_token` (localStorage first, then cookie as a fallback) over the Chrome
+ * DevTools Protocol. Once the token appears it is handed back to the caller.
  *
  * The same session can also sign in by itself: when POST /login carries
  * `email` and `password`, the bridge drives the unified login page
@@ -25,6 +28,8 @@
  *   GET    /health              -> {ok:true}
  *   POST   /login               -> {sessionId, target, chromePid}  (returns immediately)
  *                                  body: {target?, proxy?, email?, password?}
+ *                                  target may be agent.minimax.io / agent.minimaxi.com
+ *                                  or code.minimax.io / code.minimax.cn
  *   GET    /login/<sessionId>   -> {status:"pending"|"ok"|"timeout"|"error", ...}
  *   DELETE /login/<sessionId>   -> {cancelled:true}
  *
@@ -42,10 +47,11 @@
 
 import http from "node:http";
 import net from "node:net";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 
 const DEFAULT_TARGET = "https://agent.minimax.io";
 const POLL_INTERVAL_MS = 1000;
@@ -60,16 +66,46 @@ const TOKEN_KEY = "_token";
 const ACCOUNT_ORIGINS = {
   "agent.minimax.io": "https://account.minimax.io",
   "agent.minimaxi.com": "https://account.minimax.cn",
+  "code.minimax.io": "https://account.minimax.io",
+  "code.minimax.cn": "https://account.minimax.cn",
 };
+const CODE_WEB_HOSTS = new Set(["code.minimax.io", "code.minimax.cn"]);
 const LOGIN_PATH = "/unified-login";
+
+/** Code web enters through its own /auth/login route, which redirects to OAuth. */
+function isCodeWebTarget(target) {
+  try {
+    return CODE_WEB_HOSTS.has(new URL(target).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function loginEntryUrl(target) {
+  return isCodeWebTarget(target) ? `${new URL(target).origin}/auth/login` : target;
+}
 const MAILBOX_DB = (process.env.BRIDGE_MAILBOX_DB || "").trim();
 const MAILBOX_SQLITE = (process.env.BRIDGE_MAILBOX_SQLITE || "sqlite3").trim();
 
-// Reads the JWT and the origin it was read from. localStorage is per-origin, so
-// the origin tells the caller which site actually produced the token.
-const TOKEN_EXPR = `(() => {
+// Reads `_token` from localStorage and falls back to the cookie of the same
+// name. Agent writes localStorage directly; Code web lands with the cookie set
+// by /auth/callback and only later mirrors it into localStorage on boot.
+const TOKEN_READ_JS = `(() => {
   let token = null;
   try { token = localStorage.getItem(${JSON.stringify(TOKEN_KEY)}); } catch (e) { token = null; }
+  if (!token) {
+    try {
+      const raw = document.cookie.split("; ").find((part) => part.startsWith(${JSON.stringify(TOKEN_KEY)} + "="));
+      if (raw) token = decodeURIComponent(raw.slice(${JSON.stringify(TOKEN_KEY)}.length + 1));
+    } catch (e) { /* cookie is not readable from script; poll will retry after boot */ }
+  }
+  return typeof token === "string" && token ? token : null;
+})()`;
+
+// Reads the JWT and the origin it was read from. localStorage/cookies are
+// per-origin, so the origin tells the caller which site actually produced it.
+const TOKEN_EXPR = `(() => {
+  const token = ${TOKEN_READ_JS};
   return {
     token: typeof token === "string" ? token : null,
     origin: (() => { try { return location.origin; } catch (e) { return ""; } })(),
@@ -473,7 +509,7 @@ const PAGE_STATE_EXPR = `(() => ({
   hasIdentifier: !!document.querySelector(${JSON.stringify(IDENTIFIER_SELECTOR)}),
   hasPassword: !!document.querySelector('input[type="password"]'),
   text: (document.body && document.body.innerText ? document.body.innerText : "").slice(0, 300),
-  token: (() => { try { return localStorage.getItem(${JSON.stringify(TOKEN_KEY)}); } catch (e) { return null; } })(),
+  token: ${TOKEN_READ_JS},
 }))()`;
 
 // React owns these inputs and ignores a plain `.value =` assignment, so the
@@ -657,7 +693,7 @@ async function emailCodeLogin(session, email) {
   // The callback URL carries the oauth code; revisiting the agent site makes
   // the SPA replay it so the token still lands.
   try {
-    await cdp.send("Page.navigate", { url: session.target });
+    await cdp.send("Page.navigate", { url: loginEntryUrl(session.target) });
   } catch {
     return "code sign-in: could not return to the agent site";
   }
@@ -745,9 +781,10 @@ async function runAutoLogin(session) {
         // The agent site is the entry point: its Sign in button hands the
         // account site the login_redirect (oauth2 authorize + callback) that
         // the token exchange needs; a bare unified-login visit never gets one.
-        await session.cdp.send("Page.navigate", { url: session.target });
+        // Code web exposes that same entry directly at /auth/login.
+        await session.cdp.send("Page.navigate", { url: loginEntryUrl(session.target) });
         await sleep(4000);
-        await evaluate(session.cdp, CLICK_SIGN_IN_EXPR);
+        if (!isCodeWebTarget(session.target)) await evaluate(session.cdp, CLICK_SIGN_IN_EXPR);
       } catch {
         /* a dead socket is handled by the wait below */
       }
@@ -823,6 +860,252 @@ async function runAutoLogin(session) {
     return fail(`login did not complete${last && last.text ? `: ${last.text}` : ""}`);
   } catch (error) {
     fail(`auto login crashed: ${error.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Playwright driver (automated logins)
+// ---------------------------------------------------------------------------
+
+// The account site sits behind a bot sensor that rejects the /oauth2/login POST
+// when the browser is driven over a raw CDP socket, even though the form fills
+// and submits. A Playwright-launched context goes through the same flow and is
+// accepted, so automated sign-ins run here while manual windows keep the plain
+// Chrome path below.
+// Playwright is only needed for automated logins: the account site's bot
+// sensor rejects the raw-CDP password flow. The deployment may install it in
+// the repo, globally, or point BRIDGE_PLAYWRIGHT_MODULE at it; the hardcoded
+// /opt path is the venice2api layout this bridge was first deployed beside.
+const PLAYWRIGHT_CANDIDATES = (() => {
+  const candidates = [];
+  const add = (value) => {
+    const trimmed = String(value || "").trim();
+    if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed);
+  };
+  add(process.env.BRIDGE_PLAYWRIGHT_MODULE);
+  add("playwright-core");
+  add("playwright");
+  for (const root of String(process.env.NODE_PATH || "").split(path.delimiter)) {
+    add(root && path.join(root, "playwright-core"));
+    add(root && path.join(root, "playwright"));
+  }
+  try {
+    const globalRoot = execSync("npm root -g", {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    }).trim();
+    add(globalRoot && path.join(globalRoot, "playwright-core"));
+    add(globalRoot && path.join(globalRoot, "playwright"));
+  } catch {
+    /* npm is optional; a repo-local or env-provided install still works */
+  }
+  add("/opt/venice2api/node_modules/playwright-core");
+  return candidates;
+})();
+
+let playwrightChromium;
+
+const localRequire = createRequire(import.meta.url);
+
+async function loadPlaywright() {
+  if (playwrightChromium !== undefined) return playwrightChromium;
+  for (const candidate of PLAYWRIGHT_CANDIDATES) {
+    try {
+      const mod = localRequire(candidate);
+      playwrightChromium = mod.chromium || (mod.default && mod.default.chromium) || null;
+      if (playwrightChromium) return playwrightChromium;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  playwrightChromium = null;
+  return playwrightChromium;
+}
+
+// Fills the unified login form. A configured password is used first: the
+// email-code route calls sms/send, which is captcha-gated and currently always
+// answers 1200063. The code route stays only as a fallback for an account that
+// has no password on file and a mailbox wired in.
+async function playwrightDriveLogin(page, session) {
+  const credentials = session.credentials || {};
+  const email = (credentials.email || "").trim();
+  const password = credentials.password || "";
+  const target = session.target;
+
+  const readToken = async () => {
+    try {
+      const stored = await page.evaluate((k) => localStorage.getItem(k), TOKEN_KEY);
+      if (stored) return stored;
+    } catch {
+      /* navigation may have replaced the execution context */
+    }
+    try {
+      // Code web sets `_token` as a cookie from /auth/callback; production may
+      // mark it HttpOnly, so read it through the browser context as a fallback.
+      const cookies = await page.context().cookies();
+      const hit = cookies.find((cookie) => cookie.name === TOKEN_KEY && cookie.value);
+      return hit ? decodeURIComponent(hit.value) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // The profile is shared by every login and may still be signed in as a
+  // different account. Drop the cookies and the agent site's stored token
+  // before the form is touched, otherwise the session remembered from the
+  // previous account is handed back as this login's result (the backend then
+  // rejects it as an identity mismatch and the next account never gets in).
+  try {
+    await page.context().clearCookies();
+  } catch {
+    /* the login will fail rather than hand back a stale session */
+  }
+  await page.goto(loginEntryUrl(target), { waitUntil: "domcontentloaded", timeout: 60000 });
+  try {
+    await page.evaluate(() => localStorage.clear());
+  } catch {
+    /* the page may have navigated; a stale token is ignored below anyway */
+  }
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
+  await page.waitForTimeout(3500);
+
+  // An automated login must never adopt a token that was already in the
+  // profile: it belongs to whoever was signed in before, not to the account
+  // this login is for. Clearing cookies/localStorage above should remove it,
+  // but if that failed (or the site restored a session from another store),
+  // go through the form instead of handing the caller the wrong account.
+  let token = null;
+
+  if (!isCodeWebTarget(target)) {
+    const opened = await page.evaluate(() => {
+      const button = Array.from(document.querySelectorAll('button, [role="button"]')).find((el) => {
+        const text = (el.textContent || "").trim();
+        return text === "Sign in" || text === "Log in" || text === "登录";
+      });
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (!opened) throw new Error("no sign-in button on the agent site");
+  }
+
+  await page.waitForSelector('input[type="email"]', { timeout: 25000 });
+  await page.locator('input[type="email"]').first().fill(email);
+  await page.waitForTimeout(400);
+
+  await page.evaluate(() => {
+    const paragraph = Array.from(document.querySelectorAll("p")).find((el) =>
+      (el.textContent || "").includes("I have read and agree"),
+    );
+    if (!paragraph || !paragraph.parentElement) return;
+    const box = paragraph.parentElement.querySelector("button");
+    if (box) box.click();
+  });
+  await page.waitForTimeout(500);
+
+  await page.locator('button:has-text("Continue")').first().click({ timeout: 20000 });
+  await page.waitForSelector('input[type="password"]', { timeout: 25000 });
+
+  const codeButton = page.locator('button:has-text("Use email verification code")').first();
+  // The email-code route calls /v1/api/user/login/sms/send, which is gated by
+  // reCAPTCHA Enterprise and currently always answers 1200063
+  // ("verification failed"), so the code field never opens. Password login goes
+  // through /oauth2/login and works with the same browser profile; prefer it
+  // whenever a password is on file and keep the code route only as fallback.
+  const useCode = !password && Boolean(MAILBOX_DB) && (await codeButton.count()) > 0;
+  console.log(`[bridge] ${session.id} playwright login method=${useCode ? "email-code" : "password"}`);
+
+  if (useCode) {
+    const since = Math.floor(Date.now() / 1000) - 300;
+    await codeButton.click();
+    const codeField = 'input:not([type="password"]):not([type="email"]):not([type="hidden"])';
+    await page.waitForSelector(codeField, { timeout: 25000 });
+
+    let code = null;
+    const until = Date.now() + 90000;
+    while (!code && Date.now() < until) {
+      code = mailboxCode(email, since);
+      if (!code) await page.waitForTimeout(2000);
+    }
+    if (!code) throw new Error("code sign-in: no verification code arrived in the mailbox");
+
+    await page.locator(codeField).first().fill(code);
+    await page.waitForTimeout(400);
+    await page.locator('button:has-text("Continue")').first().click({ timeout: 20000 });
+  } else {
+    if (!password) throw new Error("no mailbox configured and no password supplied");
+    await page.locator('input[type="password"]').first().fill(password);
+    await page.waitForTimeout(300);
+    await page.locator('button:has-text("Continue")').first().click({ timeout: 20000 });
+  }
+
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    token = await readToken();
+    if (token) return token;
+    await page.waitForTimeout(1500);
+  }
+  throw new Error("login did not produce a token");
+}
+
+async function runPlaywrightLogin(session, chromePath, proxy) {
+  const fail = (message) => {
+    delete session.credentials;
+    if (session.status !== "pending") return;
+    session.status = "error";
+    session.error = message;
+    console.log(`[bridge] ${session.id} playwright login failed: ${message}`);
+  };
+
+  const chromium = await loadPlaywright();
+  if (!chromium) {
+    fail("playwright is not installed");
+    return;
+  }
+
+  let context = null;
+  try {
+    context = await chromium.launchPersistentContext(PROFILE_DIR, {
+      executablePath: chromePath,
+      headless: false,
+      args: [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        ...(proxy ? [`--proxy-server=${proxy}`] : []),
+      ],
+      viewport: { width: 1366, height: 900 },
+      locale: "en-US",
+      timeout: 30000,
+    });
+    const pages = context.pages();
+    const page = pages.length ? pages[0] : await context.newPage();
+    page.setDefaultTimeout(25000);
+
+    const token = await playwrightDriveLogin(page, session);
+    delete session.credentials;
+    if (session.status !== "pending") return;
+    session.token = token;
+    session.host = (() => {
+      try {
+        return new URL(session.target).host;
+      } catch {
+        return null;
+      }
+    })();
+    session.status = "ok";
+    console.log(`[bridge] ${session.id} playwright login ok`);
+  } catch (error) {
+    fail(String((error && error.message) || error).slice(0, 180));
+  } finally {
+    if (context) {
+      try {
+        await context.close();
+      } catch {
+        /* the context is gone already */
+      }
+    }
   }
 }
 
@@ -1028,6 +1311,61 @@ async function handleLogin(req, res) {
       error: "a browser login window is already open; finish or cancel it first",
     });
     return;
+  }
+
+  // Automated logins go through Playwright: the raw-CDP browser below is
+  // rejected by the account site's bot sensor before /oauth2/login.
+  if (auto) {
+    const chromium = await loadPlaywright();
+    if (chromium) {
+      try {
+        fs.mkdirSync(PROFILE_DIR, { recursive: true });
+      } catch (error) {
+        sendJson(res, 500, { error: `could not create the profile dir: ${error.message}` });
+        return;
+      }
+      profileChrome = PROFILE_RESERVED;
+      const id = globalThis.crypto.randomUUID();
+      const session = {
+        id,
+        target,
+        chromePid: 0,
+        chromeProc: null,
+        debugPort: 0,
+        userDataDir: PROFILE_DIR,
+        status: "pending",
+        token: null,
+        host: null,
+        error: null,
+        cdp: null,
+        timer: null,
+        auto,
+        armed: true,
+        credentials: { email, password },
+        createdAt: Date.now(),
+        deadline: Date.now() + TTL_MS,
+      };
+      sessions.set(id, session);
+      console.log(
+        `[bridge] ${id} started target=${target} auto=1 driver=playwright${proxy ? ` proxy=${proxy}` : ""} ttl=${Math.round(TTL_MS / 1000)}s`,
+      );
+      sendJson(res, 200, { sessionId: id, target, chromePid: 0, auto });
+
+      runPlaywrightLogin(session, chrome, proxy)
+        .catch((error) => {
+          if (session.status !== "pending") return;
+          session.status = "error";
+          session.error = String((error && error.message) || error).slice(0, 180);
+          console.log(`[bridge] ${id} error ${session.error}`);
+        })
+        .finally(() => {
+          if (profileChrome === PROFILE_RESERVED) profileChrome = null;
+        });
+      return;
+    }
+    console.warn(
+      "[bridge] playwright-core not found; automated login will fall back to the raw-CDP driver, which the account site may reject. Install playwright-core or set BRIDGE_PLAYWRIGHT_MODULE.",
+    );
   }
 
   let debugPort;

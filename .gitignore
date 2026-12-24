@@ -21,9 +21,6 @@ tongji-vpn.env
 # 运行时数据 / 本机账号 / 本机路径 / 二进制产物，绝不入库。
 vendor/minimax2api/data/
 vendor/minimax2api/minimax2api.exe
-vendor/officeace2api/data/
-vendor/officeace2api.bak-*/
-vendor/officeace2api.corrupt-data-*/
 
 # 本地编辑备份 / 归档 / 调试探针，不入库。
 *.bak-*

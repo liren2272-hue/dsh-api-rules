@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -460,6 +461,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	creq := toTraeRequest(&req, bareModel)
+	creq.Function = modelFunction(ch, bareModel)
 
 	owners := s.ownerOf(r)
 	st := newChatStat(time.Now(), req.Model, stream)
@@ -479,19 +481,36 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 选号 + 轮换：最多尝试 maxRotate 个账号（首个失败则换号重试）。
+	// 请求进入前先检查 IP 保护闸：若已激活且无独立代理账号，立刻返回 429 + Retry-After，
+	// **零请求打上游**，让已被封/限流的出口 IP 尽快冷却恢复。
+	if sec, msg, blocked := s.ipShieldBlocked(ch); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		st.markFailed()
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", msg)
+		return
+	}
+
+	// 选号 + 轮换：最多尝试 effectiveMaxRotate 个账号（首个失败则换号重试）。
 	tried := map[string]bool{}
+	realmRateCount := map[string]int{}
+	blockedRealms := map[string]bool{}
 	var lastErr error
 	degradedTried := false
-	for attempt := 0; attempt < s.maxRotate; attempt++ {
-		// WAF IP 级闸：已激活时**不再尝试下一个账号**。
-		//
-		// 为什么：IP 被封时逐个换号是反效果的 —— 每换一个号就多打一次上游，
-		// 把请求量放大到已被封的来源 IP 上，只会延长封禁窗口。
-		// 注意判定放在**取号之前**（workbuddy2api 的经验：判定要在退避/取号之前，
-		// 否则本轮仍会多打一次）。
-		if attempt > 0 && s.wafIP != nil && s.wafIP.Active(time.Now()) {
-			s.logf("WARN: WAF IP 级闸激活中，终止本轮轮转（已试 %d 个账号，不再放大请求量）", attempt)
+	maxAttempts := s.effectiveMaxRotate()
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if blockedRealms[realmKey] {
+			if !s.canFailoverToOtherRealm(realmKey, bareModel, tried, blockedRealms) {
+				break
+			}
+			if alt, ok := s.otherRealmChannel(realmKey); ok && alt != nil {
+				ch = alt
+				realmKey = alt.Realm
+				st.setRealm(realmKey)
+				st.setCredits(s.modelCreditCost(ch, bareModel))
+			}
+		}
+		if attempt > 0 && s.wafIP != nil && s.wafIP.Active(time.Now()) && !ch.HasDedicatedProxy() && !s.canFailoverToOtherRealm(realmKey, bareModel, tried, blockedRealms) {
+			s.logf("WARN: WAF/IP 保护闸激活中，终止本轮轮转（已试 %d 个账号，不再放大请求量）", attempt)
 			break
 		}
 
@@ -548,7 +567,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				var dre chatRequest
 				if json.Unmarshal(db, &dre) == nil {
 					s.logf("WARN: 上游 400，改用极简 system prompt 重试一次（acct=%s）", acct.UID)
-					err = s.runChat(w, r, ch, acct, toTraeRequest(&dre, bareModel),
+					dreq := toTraeRequest(&dre, bareModel)
+					dreq.Function = modelFunction(ch, bareModel)
+					err = s.runChat(w, r, ch, acct, dreq,
 						bareModel, stream, includeUsage, st)
 				}
 			}
@@ -558,19 +579,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 		if err == nil {
 			s.pool.NoteSuccess(acct.UID)
+			if s.wafIP != nil {
+				s.wafIP.NoteClean()
+			}
 			return
 		}
 		st.markFailed()
 		lastErr = err
 
-		// WAF 拦截：先更新 IP 级闸，再走常规冷却处置（两者独立，见 wafip.go 注释）
-		if isWAFBlock(err) && s.wafIP != nil {
-			active, justActivated := s.wafIP.NoteWAF(acct.UID, time.Now())
-			if justActivated {
-				s.logf("WARN: WAF IP 级闸已激活（%s）—— 短窗口内多个不同账号被拦截，"+
-					"问题在上游按来源 IP 拦截而非账号；本轮不再换号重试", s.wafIP.Status()["last_reason"])
-			}
-			_ = active
+		if s.recordIPBlock(acct, realmKey, err, realmRateCount) {
+			blockedRealms[realmKey] = true
 		}
 
 		s.noteFailure(ch, acct, bareModel, err)
@@ -596,11 +614,30 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		"没有可用账号：全部账号均在冷却/熔断/禁用中，或已达在途并发上限")
 }
 
+// modelFunction 返回某模型应使用的 function 池（chat_v3 / solo_work_lite / ...）。
+//
+// 合并「国内 / 国外」后一个域内有多个产品（trae-cn + solo-cn），产品级常量
+// 不再够用：目录里每个模型带着自己所属的池。目录里查不到时退回第一个产品的
+// function（保持旧行为，让上游自己报错而不是网关瞎猜）。
+func modelFunction(ch *Channel, bareModel string) string {
+	if ch != nil && ch.Catalog != nil {
+		if m, ok := ch.Catalog.ByID(bareModel); ok && m.Function != "" {
+			return m.Function
+		}
+	}
+	if ch != nil {
+		if p := ch.PrimaryProduct(); p.Key != "" {
+			return p.Function
+		}
+	}
+	return ""
+}
+
 // otherRealmChannel 在目标域完全没有渠道时，返回可兜底的另一个域。
 //
-// 配对关系：trae ↔ trae-intl、solo ↔ solo-intl（同 IsSOLO 的两个版本域）。
-// 没有配对（或配对域也没渠道）时返回 false —— 不做"随便挑一个"的兜底，
-// 那会让 trae 的请求落到 solo 的模型池上（两者的模型清单与 function 都不同）。
+// 合并后只剩两个域：trae（国内） ↔ trae-intl（国外）。
+// 「国内国外限流/账号限流要用其他的补」——目标域账号全部冷却/限流时，
+// 由 pickAccountWithFailover 调到这里切到另一个域，两边互为补位。
 func (s *Server) otherRealmChannel(realmKey string) (*Channel, bool) {
 	var altKey string
 	switch realmKey {
@@ -608,10 +645,6 @@ func (s *Server) otherRealmChannel(realmKey string) (*Channel, bool) {
 		altKey = realm.TraeIntl
 	case realm.TraeIntl:
 		altKey = realm.Trae
-	case realm.Solo:
-		altKey = realm.SoloIntl
-	case realm.SoloIntl:
-		altKey = realm.Solo
 	default:
 		return nil, false
 	}
@@ -1049,8 +1082,9 @@ func (s *Server) noteFailure(ch *Channel, a *pool.Account, model string, err err
 	if errors.As(err, &ue) {
 		switch {
 		case ue.UpstreamCode() == 4011 || ue.Status == http.StatusTooManyRequests:
-			d := s.pool.CooldownSoftRate(a.UID, "上游 4011 限流")
-			s.logf("WARN: 账号 %s 限流，冷却 %s", a.UID, d)
+			d := s.pool.CooldownSoftRate(a.UID, "上游 4011 限流/风控")
+			devMask, devSrc := a.Store.EffectiveChatDeviceInfo()
+			s.logf("WARN: 账号 %s 触发上游 4011 限流/风控，冷却 %s（dev=%s[%s], %s）", a.UID, d, devMask, devSrc, trimForLog(ue.Body, 160))
 			return
 		case ue.Status == http.StatusUnauthorized:
 			s.pool.Cooldown(a.UID, pool.CoolHard, 24*time.Hour, "凭证失效（需重新登录客户端）")
@@ -1179,6 +1213,8 @@ func isClientRequestError(ue *traectl.UpstreamError) bool {
 	return false
 }
 
+const upstream4011Message = "Trae 上游限流/风控（4011）：账号已进入短时冷却。若账号未使用、仍有积分却立即触发，请排查：1) x-device-id 是否为纯数字设备 ID；2) 宿主机/容器是否命中 trae-api-cn.mchost.guru 代理或高危机房 IP 池；3) 稍候待冷却/限流恢复后再试"
+
 // writeTraeError 把协议错误映射为 OpenAI 错误响应。
 func writeTraeError(w http.ResponseWriter, err error) {
 	var ue *traectl.UpstreamError
@@ -1188,8 +1224,7 @@ func writeTraeError(w http.ResponseWriter, err error) {
 			writeOpenAIError(w, http.StatusUnauthorized, "upstream_unauthorized",
 				"Trae 凭证失效：请在 Trae 客户端重新登录（网关会自动读取新凭据）")
 		case ue.UpstreamCode() == 4011 || ue.Status == http.StatusTooManyRequests:
-			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded",
-				"Trae 上游限流（4011）：账号已进入冷却，请稍后重试")
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", upstream4011Message)
 		case ue.Status >= 500:
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", ue.Error())
 		default:
@@ -1212,6 +1247,7 @@ func writeTraeError(w http.ResponseWriter, err error) {
 
 // writeOpenAIError 输出 OpenAI 风格的错误信封。
 func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
+	setRetryAfterIfNeeded(w, status)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{

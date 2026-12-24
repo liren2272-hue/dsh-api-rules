@@ -467,11 +467,11 @@ func TestImagePart(t *testing.T) {
 	}
 }
 
-// TestHeaders 请求头：必须含 Cloud-IDE-JWT / x-app-id / 纯数字 version-code。
+// TestHeaders 请求头：必须含 Cloud-IDE-JWT / x-app-id / 纯数字 x-device-id 与 version-code。
 func TestHeaders(t *testing.T) {
 	c := &Client{Store: testStore(t, Products[0])}
-	cred, mid, _ := c.Store.Snapshot()
-	h := c.headers(cred, mid)
+	cred, mid, did := c.Store.Snapshot()
+	h := c.headers(cred, mid, did)
 	if h["Authorization"] != "Cloud-IDE-JWT test-token" {
 		t.Errorf("Authorization = %q", h["Authorization"])
 	}
@@ -481,8 +481,24 @@ func TestHeaders(t *testing.T) {
 	if h["x-app-id"] != chatAppID {
 		t.Errorf("x-app-id = %q", h["x-app-id"])
 	}
-	if len(h["x-device-id"]) != 32 {
-		t.Errorf("x-device-id 长度 = %d want 32（sha256(machineId) 前 32）", len(h["x-device-id"]))
+	if h["x-device-id"] != did {
+		t.Errorf("x-device-id = %q want Store.DeviceID %q", h["x-device-id"], did)
+	}
+	if !isNumericDeviceID(h["x-device-id"]) {
+		t.Errorf("x-device-id 必须为纯数字，得到 %q（32位 hex 会触发上游 4011）", h["x-device-id"])
+	}
+	// 当 Store.DeviceID 缺失、非数字或超出安全上限 (>= 4500000000000000，如旧版 OAuth 随机 5xxx~9xxx) 时，
+	// 应确定性派生 15 位纯数字 ID（<= 999999999999999）
+	derived1 := c.headers(cred, mid, "")["x-device-id"]
+	derived2 := c.headers(cred, mid, "invalid-hex-dev")["x-device-id"]
+	derived3 := c.headers(cred, mid, "9639252012822720")["x-device-id"]
+	derived4 := c.headers(cred, mid, "5482930485712345")["x-device-id"]
+	if !isNumericDeviceID(derived1) || len(derived1) != 15 || derived1 != derived2 || derived1 != derived3 || derived1 != derived4 {
+		t.Errorf("缺省/非法/越界 DeviceID 应确定性派生 15 位纯数字 ID，got %q, %q, %q, %q", derived1, derived2, derived3, derived4)
+	}
+	// 处于安全区间的真实 16 位数字 ID 必须原样保留
+	if safe := c.headers(cred, mid, "1234567890123456")["x-device-id"]; safe != "1234567890123456" {
+		t.Errorf("安全区间 16 位 DeviceID 不应被改写，got %q", safe)
 	}
 	for _, r := range h["x-ide-version-code"] {
 		if r < '0' || r > '9' {
@@ -502,8 +518,8 @@ func TestHeaders(t *testing.T) {
 	}
 	// 显式覆盖必须生效
 	c2 := &Client{Store: testStore(t, Products[0]), UserAgent: "custom/1.0"}
-	cred2, mid2, _ := c2.Store.Snapshot()
-	if got := c2.headers(cred2, mid2)["User-Agent"]; got != "custom/1.0" {
+	cred2, mid2, did2 := c2.Store.Snapshot()
+	if got := c2.headers(cred2, mid2, did2)["User-Agent"]; got != "custom/1.0" {
 		t.Errorf("UserAgent 覆盖未生效: %q", got)
 	}
 }
@@ -708,6 +724,95 @@ func TestChatKeepAliveStreamTermination(t *testing.T) {
 		// 成功立刻返回
 	case <-time.After(2 * time.Second):
 		t.Fatal("event: error 到达后未能立刻返回，4011 限流卡死阻塞在扫描器中！")
+	}
+}
+
+// TestChatDoesNotFallbackOnSSEError 验证主端点返回 HTTP 200 + event:error（如 4011 限流）时，
+// 绝不回退到其他端点（防止出现之前回退到 create_agent_task 报 4001 missing conversation_id 并掩盖真实 4011 的问题）。
+func TestChatDoesNotFallbackOnSSEError(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == chatIDEPath {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: error\ndata: {\"code\":4011,\"message\":\"rate limit\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":4001,"message":"should never reach fallback endpoint"}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{Store: testStore(t, Products[0]), Base: srv.URL}
+	err := c.Chat(context.Background(), ChatRequest{Model: "glm-5.2", Messages: nil}, nil)
+	if err == nil {
+		t.Fatal("期望返回 4011 错误")
+	}
+	if len(paths) != 1 || paths[0] != chatIDEPath {
+		t.Fatalf("SSE error 后不应再回退到备用端点，实际调用路径: %v", paths)
+	}
+	var ue *UpstreamError
+	if !asUpstream(err, &ue) || ue.UpstreamCode() != 4011 {
+		t.Errorf("应原样返回 4011 UpstreamError，实际: %v", err)
+	}
+}
+
+// TestChatDoesNotFallbackOnClientOrWAFErrors 验证主端点返回 400/403/429 时绝不回退到备用端点。
+func TestChatDoesNotFallbackOnClientOrWAFErrors(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden, http.StatusTooManyRequests} {
+		var paths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"code":4001,"message":"rejected"}`))
+		}))
+		c := &Client{Store: testStore(t, Products[0]), Base: srv.URL}
+		err := c.Chat(context.Background(), ChatRequest{Model: "glm-5.2"}, nil)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("HTTP %d 应返回错误", status)
+		}
+		if len(paths) != 1 {
+			t.Errorf("HTTP %d 不应触发端点回退，实际调用路径: %v", status, paths)
+		}
+	}
+}
+
+// TestChatFallbackToRawChatV2On404 验证主端点返回 404 或 5xx 时，能平滑回退到 /api/ide/v2/llm_raw_chat。
+func TestChatFallbackToRawChatV2On404(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == chatIDEPath {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("404 not found"))
+			return
+		}
+		if r.URL.Path == rawChatV2Path {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: output\ndata: {\"response\":\"ok\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	c := &Client{Store: testStore(t, Products[0]), Base: srv.URL}
+	var out string
+	err := c.Chat(context.Background(), ChatRequest{Model: "glm-5.2"}, func(d Delta) error {
+		out += d.Content
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("回退到 rawChatV2 应成功，实际报错: %v", err)
+	}
+	if out != "ok" {
+		t.Errorf("输出 = %q want ok", out)
+	}
+	if len(paths) != 2 || paths[0] != chatIDEPath || paths[1] != rawChatV2Path {
+		t.Errorf("调用路径 = %v want [%s %s]", paths, chatIDEPath, rawChatV2Path)
 	}
 }
 

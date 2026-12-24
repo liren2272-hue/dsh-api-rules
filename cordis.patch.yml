@@ -60,77 +60,6 @@
                 maxTokens: 65536
                 # 上游 /v1/models 声明 image，且已用 nonce 图实测通过。
                 supportsImages: true
-          # 果办 (OfficeAce)：DSH -> 8788（本插件，回环转发 + 参数规则）-> 本插件自带的
-          # officeace2api :7864（源码内嵌在 vendor/officeace2api/）。
-          #
-          # 「跳转页」形态：账号与登录全部由 officeace2api 负责，本插件只做转发，
-          # 设置卡片上不出现任何密钥输入框，只给一个「打开管理面板」入口。
-          # 面板要口令（内嵌副本的 config.json -> admin.token），所以 adminUrl 直接
-          # 带上 ?token=，点开即可进，不用再手输一次。
-          #
-          # 与 cline / raccoon 的差别只是「进程从哪来」：它们拉起的是机器上单独安装的
-          # exe，这里拉起的是**本插件目录里的源码副本**——所以插件之外没有任何需要
-          # 保留的文件夹，误删外部目录也不会再让 OfficeAce 失联。加账号仍走面板
-          # 「号池 → 换个账号登录」，登录完自动入库，不需要 OfficeAce 桌面端。
-          #
-          # 注：这里**不写 credentialed**。写它等于让本插件自己存「网关地址 + Authorization」
-          # 去直连上游，那是另一种部署形态，与「跳转页」诉求相反（该路径的代码仍在，
-          # 由 test/credentialed-endpoint.test.mjs 覆盖）。
-          - id: officeace
-            upstream: "http://127.0.0.1:7864/v1"
-            apiKey: "sk-officeace"
-            adminUrl: "http://127.0.0.1:7864/admin?token=officeace-local-admin"
-            # 已经跑着的实例绝不重复拉起；只在没人监听 7864 时才用内嵌副本起一个。
-            # 健康端点在站点根（/healthz），不在 upstream 之后，所以用 readyUrl。
-            launch:
-              # ⚠ 按本机实际路径填写：node.exe 用你 DSH runtime 里的绝对路径，
-              # cwd 用本插件 vendor/officeace2api 的绝对路径。
-              command: "C:\\Users\\15940\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\node\\bin\\node.exe"
-              args:
-                - "src/index.mjs"
-              # config.json 按 process.cwd() 解析，必须把 cwd 指到内嵌副本根目录。
-              cwd: "C:\\Users\\15940\\Documents\\dsh-plugins\\dsh-api-rules\\vendor\\officeace2api"
-              readyUrl: "http://127.0.0.1:7864/healthz"
-              readyTimeoutMs: 30000
-              readyPollMs: 500
-              killOnStop: true
-            rules:
-              - officeace
-            concurrency: 4
-            sessionHoldMs: 60000
-            # 2026-12-01 同 codearts/cline：不写就吃 UPSTREAM_TIMEOUT_MS=120_000，思考超 120s 被掐断。
-            # 本路由经回环转发到 officeace2api :7864，长思考同样会中招，给到 600000（10 分钟）。
-            timeoutMs: 600000
-            # 模型清单（实测自本机 officeace2api :7864 /v1/models；仓库文档里的
-            # officeace-llm-* 命名已废弃，当前真实 id 见下）。7864 在线时这些即
-            # 可直接拉取；离线时作为回显示项。
-            models:
-              - id: deepseek-v4-flash
-                maxTokens: 65536
-              - id: deepseek-v4-flash-0731
-                maxTokens: 65536
-              - id: deepseek-v4.1-flash
-                maxTokens: 65536
-              - id: deepseek-v4.1-flash-0930
-                maxTokens: 65536
-              - id: glm-5.1
-                maxTokens: 65536
-              - id: glm-5.2
-                maxTokens: 65536
-              - id: glm-5.2-zx
-                maxTokens: 65536
-              - id: glm-5.3
-                maxTokens: 65536
-              - id: glm-5.3-zx
-                maxTokens: 65536
-              - id: kimi-k2.6
-                maxTokens: 65536
-              - id: kimi-k3
-                maxTokens: 65536
-              - id: qwen3-30b-a3b
-                maxTokens: 65536
-              - id: qwen3-32b
-                maxTokens: 65536
           # cline（cline2api）：DSH -> 8788（本插件，规则 + 启动期自动拉起）-> cline2api :3457。
           #
           # cline2api 默认端口 3457；数据目录默认 ~/.dsh/cline2api。本路由通过 launch 在插件
@@ -214,7 +143,7 @@
           #   - 账号与登录全部在 CPA 的 raccoon2api 控制台里完成；
           #   - `launch` 负责在 DSH 启动时把 CPA 本体拉起来。
           #
-          # 模型 id 一律带 `raccoon/` 前缀（CPA 侧剥前缀再请求上游）。下面是 9 个
+          # 模型 id 一律带 `raccoon/` 前缀（CPA 侧剥前缀再请求上游）。下面是 12 个
           # 全部模型，取自 CPA 的 /v1/models 与 /v0/management/raccoon2api/models
           # （后者带 ContextLength / MaxCompletionTokens / SupportedInputModalities）。
           #
@@ -251,6 +180,10 @@
               env:
                 RACCOON_MANAGEMENT_KEY: "raccoon-local-admin"
             models:
+              - id: raccoon/raccoon-090dd3
+                name: Raccoon-Work
+                contextWindow: 1000000
+                maxTokens: 100000
               - id: raccoon/raccoon-19b265
                 name: Raccoon-Work-260817-A
                 contextWindow: 1000000
@@ -259,34 +192,42 @@
                 name: Raccoon-Work-260817-B
                 contextWindow: 1000000
                 maxTokens: 100000
-              - id: raccoon/raccoon-8c4485
-                name: Raccoon-Work
-                contextWindow: 1000000
-                maxTokens: 100000
               - id: raccoon/sn-deepseek-v4-1-flash-1017
                 name: DeepSeek-V4.1-Flash-1017
                 contextWindow: 1000000
                 maxTokens: 100000
-              - id: raccoon/sn-glm-5-3
-                name: GLM-5-3
+              - id: raccoon/sn-deepseek-v4-1-flash-1214
+                name: DeepSeek-V4.1-Flash-1214
+                contextWindow: 1000000
+                maxTokens: 100000
+              - id: raccoon/sn-glm-5-4
+                name: GLM-5.4
                 contextWindow: 1000000
                 maxTokens: 100000
               - id: raccoon/sn-glm-5-3-flash
-                name: GLM-5-3-Flash
+                name: GLM-5.3-Flash
                 contextWindow: 1000000
                 maxTokens: 100000
-              - id: raccoon/sn-kimi-k3
-                name: Kimi-K3
+              - id: raccoon/sn-kimi-k3-1-pro
+                name: Kimi-K3.1-Pro
                 contextWindow: 1000000
                 maxTokens: 100000
-              - id: raccoon/sn-sensenova-6-8-flash
-                name: SenseNova-6.8-Flash
-                contextWindow: 256000
-                maxTokens: 63999
+              - id: raccoon/sn-minimax-m4
+                name: MiniMax-M4
+                contextWindow: 1000000
+                maxTokens: 262144
+              - id: raccoon/sn-qwen4-max
+                name: Qwen4-Max
+                contextWindow: 1000000
+                maxTokens: 100000
               - id: raccoon/sn-sensenova-6-8-flash-lite
                 name: SenseNova-6.8-Flash-Lite
-                contextWindow: 256000
-                maxTokens: 63999
+                contextWindow: 262144
+                maxTokens: 65536
+              - id: raccoon/sn-sensenova-6-9-flash
+                name: SenseNova-6.9-Flash
+                contextWindow: 1000000
+                maxTokens: 100000
 
           # MiniMax（minimax2api）：DSH -> 8788（本插件，回环转发 + 参数规则）-> minimax2api :8080。
           #
@@ -560,149 +501,6 @@
               high: high
               xhigh: xhigh
               max: max
-      officeace:
-        apiKeyEnv: API_RULES_BEARER
-        api: openai-completions
-        baseURL: http://127.0.0.1:8788/officeace/v1
-        models:
-          # 华为 ModelArts，经本插件 vendor/officeace2api 网关转发。网关在 stripThinking
-          # 时才会剥掉 reasoning_effort；对下列「会校验」的模型，网关原样透传。
-          # 注意 glm-5.3 被网关剥掉（实测 invalid 值也返回 200），故不声明强度档。
-          - id: deepseek-v4-flash
-            name: DeepSeek-V4-Flash
-            maxTokens: 65536
-            # 实测 400：reasoning_effort must be [low, medium, high, xhigh, max]（不接受 none）
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: deepseek-v4-flash-0731
-            name: DeepSeek-V4-Flash-0731
-            maxTokens: 65536
-            # 实测接受 none / low / medium / high / xhigh / max（none 走 off 档，未声明以免覆盖上游默认）
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: deepseek-v4.1-flash
-            name: DeepSeek-V4.1-Flash
-            maxTokens: 65536
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: deepseek-v4.1-flash-0930
-            name: DeepSeek-V4.1-Flash-0930
-            maxTokens: 65536
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: glm-5.1
-            name: GLM-5.1
-            maxTokens: 65536
-            # 实测 400：reasoning_effort must be [low, medium, high, xhigh, max]
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: glm-5.2
-            name: GLM-5.2
-            maxTokens: 65536
-            # 实测 400：reasoning_effort must be [minimal, low, medium, high, xhigh, max]（none 走 off 档，未声明）
-            reasoningEfforts:
-              minimal: minimal
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: glm-5.2-zx
-            name: GLM-5.2-ZX
-            maxTokens: 65536
-          - id: glm-5.3
-            name: GLM-5.3
-            maxTokens: 65536
-            # 2026-11-08 实测（经 8788 officeace 路由）：low/medium/high/xhigh/max 全 200
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: glm-5.3-zx
-            name: GLM-5.3-ZX
-            maxTokens: 65536
-          - id: kimi-k2.6
-            name: Kimi-K2.6
-            maxTokens: 65536
-            # 实测 400：reasoning_effort must be [low, medium, high, xhigh, max]
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: kimi-k3
-            name: Kimi-K3
-            maxTokens: 65536
-            # 2026-11-08 实测（经 8788 officeace 路由）：low/medium/high/xhigh/max 全 200
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: qwen3-30b-a3b
-            name: Qwen3-30B-A3B
-            maxTokens: 65536
-            # 2026-11-08 实测（经 8788 officeace 路由）：low/medium/high/xhigh/max 全 200
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: qwen3-32b
-            name: Qwen3-32B
-            maxTokens: 65536
-            # 2026-11-08 实测（经 8788 officeace 路由）：low/medium/high/xhigh/max 全 200
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: deepseek-v4.1-flash-1017
-            name: DeepSeek-V4.1-Flash-1017
-            maxTokens: 65536
-            # 实测 2026-11-08（经 8788 officeace 路由）：low/medium/high/xhigh/max 全 200。
-            # 不声明会让 pi-ai 解析成 reasoning:false，任何档位都在 pi-ai 内部抛
-            # UNSUPPORTED_REASONING_EFFORT（发生在进规则层之前），故必须声明。
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
-          - id: glm-5.3-flash
-            name: GLM-5.3-Flash
-            maxTokens: 65536
-            # 实测 400：该模型「始终思考」，不支持关闭思考；可用 low / high / max
-            reasoningEfforts:
-              low: low
-              high: high
-              max: max
       # cline（cline2api）：baseURL 指向本插件 8788 上的 /cline/v1 路由，
       # 该路由在插件启动时自动拉起 cline2api（默认 :3457）。apiKeyEnv 同样是占位 bearer
       # （见上方头注释）。
@@ -755,13 +553,23 @@
       #
       # 这里是**模型选择器显示哪些模型**的唯一来源：llm-pi-ai 不会向上游查询清单，
       # 只展示这段里声明过的条目（上游 REST 里多出来的模型不会自动出现）。
-      # 9 条与 CPA 的 /v0/management/raccoon2api/models 一一对应，name 用上游
+      # 12 条与 CPA 的 /v0/management/raccoon2api/models 一一对应，name 用上游
       # DisplayName，contextWindow / maxTokens 用 ContextLength / MaxCompletionTokens。
       raccoon:
         apiKeyEnv: API_RULES_BEARER
         api: openai-completions
         baseURL: http://127.0.0.1:8788/raccoon/v1
         models:
+          - id: raccoon/raccoon-090dd3
+            name: Raccoon-Work
+            contextWindow: 1000000
+            maxTokens: 100000
+            # raccoon2api 插件会归一化：off/none/minimal → low；low/medium/high 保留；
+            # GLM/Kimi 的 medium → high。不声明 off。
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
           - id: raccoon/raccoon-19b265
             name: Raccoon-Work-260817-A
             contextWindow: 1000000
@@ -782,19 +590,6 @@
               low: low
               medium: medium
               high: high
-          - id: raccoon/raccoon-8c4485
-            name: Raccoon-Work
-            contextWindow: 1000000
-            maxTokens: 100000
-            input:
-              - text
-              - image
-            # raccoon2api 插件会归一化：off/none/minimal → low；low/medium/high 保留；
-            # GLM/Kimi 的 medium → high。不声明 off。
-            reasoningEfforts:
-              low: low
-              medium: medium
-              high: high
           - id: raccoon/sn-deepseek-v4-1-flash-1017
             name: DeepSeek-V4.1-Flash-1017
             contextWindow: 1000000
@@ -808,10 +603,26 @@
               low: low
               medium: medium
               high: high
-          - id: raccoon/sn-glm-5-3
-            name: GLM-5-3
+          - id: raccoon/sn-deepseek-v4-1-flash-1214
+            name: DeepSeek-V4.1-Flash-1214
             contextWindow: 1000000
             maxTokens: 100000
+            input:
+              - text
+              - image
+            # raccoon2api 插件会归一化：off/none/minimal → low；low/medium/high 保留；
+            # GLM/Kimi 的 medium → high。不声明 off。
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
+          - id: raccoon/sn-glm-5-4
+            name: GLM-5.4
+            contextWindow: 1000000
+            maxTokens: 100000
+            input:
+              - text
+              - image
             # raccoon2api 插件会归一化：off/none/minimal → low；low/medium/high 保留；
             # GLM/Kimi 的 medium → high。不声明 off。
             reasoningEfforts:
@@ -819,7 +630,7 @@
               medium: medium
               high: high
           - id: raccoon/sn-glm-5-3-flash
-            name: GLM-5-3-Flash
+            name: GLM-5.3-Flash
             contextWindow: 1000000
             maxTokens: 100000
             input:
@@ -831,8 +642,8 @@
               low: low
               medium: medium
               high: high
-          - id: raccoon/sn-kimi-k3
-            name: Kimi-K3
+          - id: raccoon/sn-kimi-k3-1-pro
+            name: Kimi-K3.1-Pro
             contextWindow: 1000000
             maxTokens: 100000
             input:
@@ -844,10 +655,23 @@
               low: low
               medium: medium
               high: high
-          - id: raccoon/sn-sensenova-6-8-flash
-            name: SenseNova-6.8-Flash
-            contextWindow: 256000
-            maxTokens: 63999
+          - id: raccoon/sn-minimax-m4
+            name: MiniMax-M4
+            contextWindow: 1000000
+            maxTokens: 262144
+            input:
+              - text
+              - image
+            # raccoon2api 插件会归一化：off/none/minimal → low；low/medium/high 保留；
+            # GLM/Kimi 的 medium → high。不声明 off。
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
+          - id: raccoon/sn-qwen4-max
+            name: Qwen4-Max
+            contextWindow: 1000000
+            maxTokens: 100000
             input:
               - text
               - image
@@ -859,22 +683,24 @@
               high: high
           - id: raccoon/sn-sensenova-6-8-flash-lite
             name: SenseNova-6.8-Flash-Lite
-            contextWindow: 256000
-            maxTokens: 63999
+            contextWindow: 262144
+            maxTokens: 65536
             input:
               - text
               - image
-
             # raccoon2api 插件会归一化：off/none/minimal → low；low/medium/high 保留；
             # GLM/Kimi 的 medium → high。不声明 off。
             reasoningEfforts:
               low: low
               medium: medium
               high: high
-          - id: raccoon/raccoon-090dd3
-            name: Raccoon-Work-090dd3
+          - id: raccoon/sn-sensenova-6-9-flash
+            name: SenseNova-6.9-Flash
             contextWindow: 1000000
             maxTokens: 100000
+            input:
+              - text
+              - image
             # raccoon2api 插件会归一化：off/none/minimal → low；low/medium/high 保留；
             # GLM/Kimi 的 medium → high。不声明 off。
             reasoningEfforts:

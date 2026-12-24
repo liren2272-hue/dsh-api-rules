@@ -4,16 +4,16 @@
   "data_dir": "/app/data",
 
   "pool": {
-    "max_in_flight": 8,
+    "max_in_flight": 3,
     "breaker_threshold": 3,
     "breaker_cooldown": "30m",
     "idle_weight_per_hour": 0.5,
     "idle_weight_max": 5.0,
-    "pick_gap": "0s"
+    "pick_gap": "300ms"
   },
 
   "cooldown": {
-    "soft_rate": "600s",
+    "soft_rate": "60s",
     "soft_rate_max": "2h",
     "model_cooldown": "600s"
   },

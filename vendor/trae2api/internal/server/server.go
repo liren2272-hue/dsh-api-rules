@@ -91,7 +91,7 @@ func newPromptRewriter(cfg *config.Config) *prompt.Rewriter {
 // 二进制 `version` 却报 0.1.0。发布流程从没跑过，所以一直没人发现。
 //
 // 这个默认值是**本地 go build 出来的**二进制会报的版本（不含 tag 信息）。
-var Version = "0.2.6"
+var Version = "0.3.0"
 
 // ServiceName 网关身份标识（/healthz 透出，便于宿主识别"假成功"）。
 const ServiceName = "trae2api"
@@ -126,6 +126,8 @@ type Server struct {
 	imports *importValidator
 	// consoleSecret 运行时控制台密码（data/console.json，优先于 config）。
 	consoleSecret *consoleSecretStore
+	// updatePrefs 运行时自动更新偏好（data/update.json，优先于 config）。
+	updatePrefs *updatePrefsStore
 
 	// dsh 内嵌的 DeepSeek Harness 智能体的进程管理器（见 dsh.go）。
 	//
@@ -240,6 +242,7 @@ func New(cfg *config.Config) (*Server, error) {
 		degrade:       &degradeGate{},
 		webAuth:       newWebAuth(cfg.WebPassword),
 		consoleSecret: newConsoleSecretStore(cfg.DataDir),
+		updatePrefs:   newUpdatePrefsStore(cfg.DataDir),
 		loginLimit:    newLoginLimiter(),
 		imports:       newImportValidator(),
 		webhook:       newWebhookNotifier(cfg.Webhook.URL, cfg.Webhook.Secret, cfg.Webhook.Enabled),
@@ -247,7 +250,6 @@ func New(cfg *config.Config) (*Server, error) {
 		modelCooldown: modelCD,
 		startedAt:     time.Now(),
 	}
-	s.webAuth.initSessionsStore(cfg.DataDir)
 	if cfg.SessionSticky.Enabled {
 		s.sessions = session.New(stickyTTL)
 	}
@@ -389,6 +391,7 @@ func (s *Server) handler() http.Handler {
 	// "检查更新"模态先报一次失败 —— 那正是要修掉的症状。
 	mux.HandleFunc("GET /admin/system/update/check", s.handleUpdateCheck)
 	mux.HandleFunc("POST /admin/system/update/apply", s.withAuth(s.handleUpdateApply))
+	mux.HandleFunc("POST /admin/system/update/config", s.withAuth(s.handleUpdateConfig))
 	mux.HandleFunc("POST /admin/system/restart", s.withAuth(s.handleSystemRestart))
 	mux.HandleFunc("POST /admin/system/allow_register", s.withAuth(s.handleSetAllowRegister))
 	mux.HandleFunc("POST /auth/register", s.handleRegister)
@@ -569,9 +572,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
+	freeOnly := s.freeTierOnly()
 	for _, rk := range realm.All() {
 		if ch, ok := s.channels[rk]; ok {
-			out = append(out, ch.ModelEntries()...)
+			out = append(out, ch.ModelEntriesFiltered(freeOnly)...)
 		}
 	}
 	// 虚拟智能体模型 dsh（见 dsh.go）。
@@ -581,6 +585,27 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	// 让清单随进程启停抖动，客户端缓存会跟着乱跳。
 	out = append(out, dshModelEntry())
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": out})
+}
+
+// freeTierOnly 报告 /v1/models 是否只应列免费模型。
+//
+// 判据（按 Trae 账号档位，见 traectl.EntUsage.Plan）：
+//   - 池里全部已知档位的账号都是 free → 只列免费模型；
+//   - 只要有一个 paid 账号（它能调付费模型）→ 列全部；
+//   - 档位未知（还没刷过额度）→ 不过滤，不能因为"还没查到"就砍掉模型清单。
+func (s *Server) freeTierOnly() bool {
+	known, paid := false, false
+	for _, ch := range s.channels {
+		for _, a := range ch.Accounts() {
+			switch a.Plan() {
+			case "paid":
+				paid, known = true, true
+			case "free":
+				known = true
+			}
+		}
+	}
+	return known && !paid
 }
 
 // editionStatus 汇总已注册的版本域与产品（供 /status 诊断）。
@@ -631,9 +656,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		channels = append(channels, map[string]any{
-			"realm": rk, "label": ch.Product.Label, "product": ch.Product.Key,
-			"function": ch.Product.Function, "models": len(ch.Catalog.Models),
-			"accounts": len(ch.Accounts()),
+			"realm": rk, "label": ch.Label(), "products": ch.ProductKeys(),
+			"models": len(ch.Catalog.Models), "accounts": len(ch.Accounts()),
 		})
 	}
 	sticky := 0
@@ -887,4 +911,23 @@ func (s *chatStat) done() {
 		HasCredits: s.hasCredits && s.success,
 		At:         s.start,
 	})
+}
+
+// effectiveMaxRotate 返回单次请求允许轮转的账号上限。
+// 默认保持 s.maxRotate（至少 3），若账号池总数更大（如多个国内号 + 国际兜底号），
+// 则自动放宽到池总数（上限 16），避免还没轮转到国际兜底号就提前终止。
+func (s *Server) effectiveMaxRotate() int {
+	n := s.maxRotate
+	if n <= 0 {
+		n = 3
+	}
+	if n >= 3 && s.pool != nil {
+		if total := len(s.pool.All()); total > n {
+			n = total
+		}
+		if n > 16 {
+			n = 16
+		}
+	}
+	return n
 }

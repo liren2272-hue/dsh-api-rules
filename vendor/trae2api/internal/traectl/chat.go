@@ -6,12 +6,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,11 +20,15 @@ import (
 
 // chat 上游常量。
 //
-// 实测（见 Trae2API 阶段一验证报告）：
+// 实测（见 Trae2API 阶段一验证报告与客户端逆向）：
 //   - base 用官方 product.json 中出现的 trae-api-cn.mchost.guru（**不是** api.trae.cn）；
-//   - 三级端点回退：llm_utils_chat → ide/v1/chat → agent/v3/create_agent_task；
+//   - 二级端点回退：llm_utils_chat → ide/v2/llm_raw_chat；
+//     注意：不再回退到 /api/ide/v1/chat 或 /api/agent/v3/create_agent_task，
+//     这两者使用完全不同的请求体结构，强行回退会被上游以 4001 missing conversation_id 拒绝，
+//     反而覆盖掉主端点真实的 4011 限流/鉴权错误并导致池拒绝冷却；
 //   - 上游恒为流式（请求体 stream 必须为 true，非流式由网关在出口聚合）；
-//   - chat 上游**不校验设备指纹**（只有 OAuth 续期严格校验）。
+//   - chat 上游**要求纯数字 x-device-id**（Store.DeviceID，来自 storage.json 的
+//     iCubeAuthInfo://icube-dc:<数字>；若传 32 位 hex 派生值会被上游风控以误导性的 4011 拒绝）。
 const (
 	// DefaultChatBase CN 区 chat 上游 base。
 	DefaultChatBase = "https://trae-api-cn.mchost.guru"
@@ -31,14 +36,12 @@ const (
 	chatAppID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 	// chatIDEPath 主端点（轻量对话）。
 	chatIDEPath = "/api/agent/v3/llm_utils_chat"
-	// ideV1ChatPath 回退 1。
-	ideV1ChatPath = "/api/ide/v1/chat"
-	// agentTaskPath 回退 2（完整 agent）。
-	agentTaskPath = "/api/agent/v3/create_agent_task"
+	// rawChatV2Path 回退端点（Trae 3.3.101 使用的 raw chat v2，兼容同构消息体）。
+	rawChatV2Path = "/api/ide/v2/llm_raw_chat"
 )
 
-// chatPaths 是端点回退顺序。
-var chatPaths = []string{chatIDEPath, ideV1ChatPath, agentTaskPath}
+// chatPaths 是端点回退顺序（仅在主端点返回 404/405/5xx 时回退）。
+var chatPaths = []string{chatIDEPath, rawChatV2Path}
 
 // defaultUserAgent 是 chat 请求必须携带的 User-Agent。
 //
@@ -92,6 +95,12 @@ type ChatRequest struct {
 	Tools      []Tool
 	ToolChoice any
 	MaxTokens  int
+	// Function 指定上游的 function 池（chat_v3 / solo_work_lite / ...）。
+	//
+	// 合并「国内/国外」两域之后，一个域内有多个产品（trae-cn + solo-cn），
+	// 产品级的 function 常量不再够用 —— 每个模型自带它所属的池
+	// （Model.Function）。留空时回退到凭据所属产品的 function（旧行为）。
+	Function string
 	// SessionID 为空时自动生成；非空时用于会话粘性/上游会话关联。
 	SessionID string
 	// RequestID 为空时自动生成。
@@ -176,6 +185,15 @@ type Client struct {
 	OnRefresh func(product string, expiresAt string)
 	// Proxy 该账号专用的出站代理地址（http/https/socks5；空 = 走全局/系统代理）。
 	Proxy string
+	// AgentV3 是否优先走 agent-v3 通道（create_agent_task，默认开启）。
+	//
+	// 背景：2026-12-18 起 llm_utils_chat 对反代链路系统性返回 4011，
+	// 新版官方客户端已改走 agent-v3（见 agentv3.go 的说明）。
+	AgentV3 bool
+	// AgentV3Origin 覆盖 agent-v3 主机（默认 https://api5-normal.mchost.guru）。
+	AgentV3Origin string
+	// AgentV3BaseKey 覆盖 masticate 基础密钥（32 字节 hex）。
+	AgentV3BaseKey string
 }
 
 // ⚠️ Client **不能**持有 sync.Once / http.Client 这类带状态的字段。
@@ -276,11 +294,33 @@ func (c *Client) ensureFresh(ctx context.Context) error {
 // 行为要点：
 //   - 上游恒为流式；非流式由调用方聚合（见 Aggregate）。
 //   - 401 会触发一次续期并重试（token 可能在请求瞬间过期）。
-//   - 三级端点回退：仅当**上一个端点返回非 2xx** 时才降级；
-//     一旦拿到 2xx 就开始消费，中途出错不再降级（避免重复计费）。
+//   - 端点回退：仅当主端点返回 404/405/5xx 等"端点不可用"错误时才回退到备用端点；
+//     一旦拿到 2xx（含 SSE 里的 4011/1001 等业务错误）或收到 400/401/403/429，
+//     立即返回真实错误给上层池调度与跨区容灾处理，绝不用备用端点的错误覆盖真实原因。
 func (c *Client) Chat(ctx context.Context, req ChatRequest, onDelta func(Delta) error) error {
 	if err := c.ensureFresh(ctx); err != nil {
 		return err
+	}
+
+	// agent-v3 优先（2026-12 起 llm_utils_chat 对反代链路 4011）。
+	// 只有「通道不可用」（4011 / 404 / 405 / 5xx）且尚未向调用方吐出任何增量时
+	// 才回退旧端点 —— 已经输出过内容再回退会把两份回复拼在一起。
+	if c.AgentV3 {
+		emitted := false
+		emit := func(d Delta) error {
+			emitted = true
+			if onDelta == nil {
+				return nil
+			}
+			return onDelta(d)
+		}
+		err := c.chatAgentV3(ctx, req, emit)
+		if err == nil {
+			return nil
+		}
+		if emitted || !agentV3Fallback(err) {
+			return err
+		}
 	}
 
 	var lastErr error
@@ -290,14 +330,30 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest, onDelta func(Delta) 
 		if err == nil {
 			return nil
 		}
-		// 已开始消费（拿到了 2xx 但流中断）→ 不再降级重试，避免重复扣费/重复输出
+		// 已拿到 2xx 响应体（包括 SSE event:error 或流中断）→ 绝不降级到另一个端点
 		var consumed *consumedError
 		if errors.As(err, &consumed) {
 			return consumed.err
 		}
 		lastErr = err
+		if !shouldFallbackEndpoint(err) {
+			return err
+		}
 	}
 	return lastErr
+}
+
+// shouldFallbackEndpoint 判定是否应尝试 chatPaths 中的下一个端点。
+// 只有 404/405 或 5xx 说明当前端点路径失效或服务端内部异常，才值得换备用端点；
+// 400/401/403/429 以及网络/超时错误换同一主机的其他路径也无济于事。
+func shouldFallbackEndpoint(err error) bool {
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		return ue.Status == http.StatusNotFound ||
+			ue.Status == http.StatusMethodNotAllowed ||
+			ue.Status >= http.StatusInternalServerError
+	}
+	return false
 }
 
 // consumedError 标记「已开始消费响应体」的错误，用于阻止端点降级重试。
@@ -324,12 +380,12 @@ func (c *Client) chatOnce(ctx context.Context, path string, req ChatRequest, onD
 	defer cancelReq()
 
 	do := func() (*http.Response, error) {
-		cred, machineID, _ := c.Store.Snapshot()
+		cred, machineID, devID := c.Store.Snapshot()
 		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.base()+path, bytes.NewReader(payload))
 		if err != nil {
 			return nil, fmt.Errorf("traectl: 构造 chat 请求: %w", err)
 		}
-		for k, v := range c.headers(cred, machineID) {
+		for k, v := range c.headers(cred, machineID, devID) {
 			httpReq.Header.Set(k, v)
 		}
 		return c.client().Do(httpReq)
@@ -427,8 +483,8 @@ func truncate(s string, n int) string {
 }
 
 // headers 构造 chat 请求头。
-func (c *Client) headers(cred Credentials, machineID string) map[string]string {
-	deviceID := sha256hex(machineID)[:32]
+func (c *Client) headers(cred Credentials, machineID, deviceID string) map[string]string {
+	devID := resolveChatDeviceID(deviceID, machineID, cred.UserID)
 	ideVer := c.IDEVersion
 	if ideVer == "" {
 		ideVer = appVersion
@@ -448,7 +504,7 @@ func (c *Client) headers(cred Credentials, machineID string) map[string]string {
 		"X-Cloudide-Token":     cred.Token,
 		"x-uid":                cred.UserID,
 		"x-app-id":             chatAppID,
-		"x-device-id":          deviceID,
+		"x-device-id":          devID,
 		"x-machine-id":         machineID,
 		"x-request-id":         newUUID(),
 		"x-ide-version":        ideVer,
@@ -460,6 +516,52 @@ func (c *Client) headers(cred Credentials, machineID string) map[string]string {
 		"Content-Type":         "application/json",
 		"Accept":               "text/event-stream",
 	}
+}
+
+// maxSafeChatDeviceID 是 Trae 上游 chat gateway 实测稳定接受的纯数字 x-device-id 上限。
+// 实测大于等于 4503599627370495（例如部分 5xxx~9xxx 开头 16 位随机设备 ID）会触发上游误导性 4011 拒绝，
+// 而真实桌面端（如 3366058269681403）及任意 15 位纯数字（100000000000000~999999999999999）均正常通过。
+const maxSafeChatDeviceID uint64 = 4499999999999999
+
+// resolveChatDeviceID 返回 chat 请求头使用的安全纯数字 x-device-id。
+// 优先使用客户端/快照里解析出的真实数字 Store.DeviceID（且需在安全区间内）；
+// 仅当缺失、非数字或超出上限（例如旧版 OAuth 随机生成的 5xxx~9xxx 16 位 ID）时，
+// 按 machineID/userID 的 SHA-256 确定性派生一个 15 位纯数字（100000000000000~999999999999999）。
+func resolveChatDeviceID(deviceID, machineID, userID string) string {
+	trimmed := strings.TrimSpace(deviceID)
+	if isNumericDeviceID(trimmed) {
+		if val, err := strconv.ParseUint(trimmed, 10, 64); err == nil && val > 0 && val <= maxSafeChatDeviceID {
+			return trimmed
+		}
+	}
+	seed := strings.TrimSpace(machineID)
+	if seed == "" {
+		seed = strings.TrimSpace(userID)
+	}
+	sum := sha256.Sum256([]byte(seed))
+	v := binary.BigEndian.Uint64(sum[:8])
+	return fmt.Sprintf("%d", v%900000000000000+100000000000000)
+}
+
+// EffectiveChatDeviceInfo 返回脱敏的出站 x-device-id 与来源，便于在 4011 日志中诊断。
+func (s *Store) EffectiveChatDeviceInfo() (masked string, source string) {
+	if s == nil {
+		return "-", "none"
+	}
+	cred, mid, did := s.Snapshot()
+	resolved := resolveChatDeviceID(did, mid, cred.UserID)
+	source = "derived15"
+	if resolved == strings.TrimSpace(did) && did != "" {
+		source = "store"
+	} else if strings.TrimSpace(did) != "" {
+		source = "derived15_override"
+	}
+	if len(resolved) > 8 {
+		masked = resolved[:4] + "…" + resolved[len(resolved)-4:]
+	} else {
+		masked = resolved
+	}
+	return masked, source
 }
 
 // traeMessage 是发给上游的消息结构。
@@ -570,7 +672,7 @@ func (c *Client) buildBody(req ChatRequest) (*chatBody, error) {
 	b := &chatBody{
 		Messages:  msgs,
 		Model:     req.Model,
-		Function:  c.Store.Product.Function,
+		Function:  firstNonEmptyStr(req.Function, c.Store.Product.Function),
 		Stream:    true, // 上游恒为流式
 		RequestID: rid,
 		SessionID: sid,
@@ -725,13 +827,12 @@ func (c *Client) consume(r io.Reader, onDelta func(Delta) error) error {
 	sc.Buffer(make([]byte, 0, 64<<10), 8<<20) // 单帧可能较大（含 multimodal）
 
 	var (
-		event      string
-		sawTool    bool
-		sawContent bool
-		finish     string
-		usage      *Usage
-		upModel    string
-		errEvent   *sseError
+		event    string
+		sawTool  bool
+		finish   string
+		usage    *Usage
+		upModel  string
+		errEvent *sseError
 		// lastKeepalive 是上一次发心跳的时刻（限流用，避免灌满无意义帧）。
 		lastKeepalive time.Time
 	)
@@ -775,20 +876,17 @@ scanLoop:
 				continue // 未知帧形状：跳过而不是中断整条流
 			}
 			if o.Reasoning != "" {
-				sawContent = true
 				if err := emit(Delta{Reasoning: o.Reasoning}); err != nil {
 					return &consumedError{err}
 				}
 			}
 			if o.Response != "" {
-				sawContent = true
 				if err := emit(Delta{Content: o.Response}); err != nil {
 					return &consumedError{err}
 				}
 			}
 			for _, tc := range o.ToolCalls {
 				sawTool = true
-				sawContent = true
 				d := ToolCallDelta{Index: tc.Index, ID: tc.ID}
 				if tc.FunctionCall != nil {
 					d.Name = tc.FunctionCall.Name
@@ -853,10 +951,10 @@ scanLoop:
 			Body:   fmt.Sprintf(`{"code":%d,"message":%q}`, errEvent.Code, errEvent.Message),
 			Path:   "sse:error",
 		}
-		if sawContent {
-			return &consumedError{upErr}
-		}
-		return upErr
+		// 一旦进入 2xx SSE 流消费，即便首字未吐出也必须包装成 consumedError：
+		// 阻止 Chat() 回退到另一个端点覆盖真实业务错误（如 4011 限流）；
+		// 上层 Server 靠自己的 headersWritten 状态决定是否还能换号重试。
+		return &consumedError{upErr}
 	}
 
 	// 实测陷阱：上游发出 tool_calls 时 finish_reason 仍是 "stop"，
@@ -921,12 +1019,6 @@ func (c *Client) Aggregate(ctx context.Context, req ChatRequest) (*Aggregated, e
 		agg.ToolCalls = append(agg.ToolCalls, *byIndex[i])
 	}
 	return agg, nil
-}
-
-// sha256hex 返回 SHA-256 的 hex。
-func sha256hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
 }
 
 // newUUID 生成 RFC 4122 v4 UUID（不引入第三方依赖）。

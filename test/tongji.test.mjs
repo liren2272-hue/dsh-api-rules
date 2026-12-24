@@ -10,6 +10,7 @@
  *   6. 工具参数对象壳归一
  *   7. 业务错误（HTTP 200 里夹带 error）的翻译
  *   8. finish_reason 兜底与 ensureFinishReason 的「只思考无正文」例外
+ *   9. tools/嵌套字符串里的字面量 <image> 转义（Qwen 模板把 tools 渲染进 prompt，实测 400）
  *
  * 运行：node --test test/tongji.test.mjs 或直接 node test/tongji.test.mjs
  */
@@ -283,7 +284,183 @@ check('未发任何东西不给错误帧',
 check('meta 为 undefined 不给错误帧', tongjiRules.streamAbortFrame(undefined) === undefined)
 check('meta 为 null 不给错误帧', tongjiRules.streamAbortFrame(null) === undefined)
 
+// ---------------------------------------------------------------- 10. 死循环终止
+section('思考/正文死循环终止')
+
+// 造一段「正常长思考」：确定性伪随机词流，不含长片段复述（模拟真实 Qwen4 语料）。
+// 用 xorshift32 而不是 LCG：LCG 低位周期性太强，16 词表会凑出规律的 24 字片段，
+// 反而把「正常文本」样本自己弄成假死循环（实测 LCG 版本在 4000 字上就能凑到 >8 次）。
+function pseudoText(length) {
+  const words = ['因为', '所以', '设', '代入', '得到', '于是', '检查', '边界', '若', '则', '成立', '矛盾', '递归', '复杂度', '空间', '转移']
+  let state = 20261213
+  let out = ''
+  while (out.length < length) {
+    state ^= state << 13
+    state >>>= 0
+    state ^= state >>> 17
+    state ^= state << 5
+    state >>>= 0
+    out += words[state % words.length]
+  }
+  return out.slice(0, length)
+}
+
+// 死循环守卫按模型门控：只有 Qwen 系才套用 Qwen4 语料标定的阈值。
+const QWEN_MODEL = 'Qwen4-35B-A3B'
+const DEEPSEEK_MODEL = 'DeepSeek-V4.1-Flash'
+const normalThinking = pseudoText(4000)
+check('正常长思考不判死循环',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: normalThinking, reasoningChunks: 1200 }) === undefined)
+check('思考太短不判死循环（不足尾窗）',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: '我在想'.repeat(50), reasoningChunks: 50 }) === undefined)
+check('meta 为 null 不判死循环', tongjiRules.thinkingLimitFrame(null) === undefined)
+check('meta 为 undefined 不判死循环', tongjiRules.thinkingLimitFrame(undefined) === undefined)
+
+// 死循环：同一段 24 字在尾窗里反复出现（真实循环是整段重写，远不止 10 次）
+const loopGram = '让我们重新审视这个问题的关键在于边界的处理是否严谨'
+const loopThinking = normalThinking + loopGram.repeat(12)
+const thinkingFrame = tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: loopThinking, reasoningChunks: 1500 })
+check('思考重复命中终止帧', thinkingFrame !== undefined, JSON.stringify(thinkingFrame))
+equal('思考终止帧 finish_reason 是 length', thinkingFrame?.choices?.[0]?.finish_reason, 'length')
+equal('思考终止帧带 reason=repetition', thinkingFrame?._thinking_loop?.reason, 'repetition')
+check('思考终止帧不改 delta（不伪造正文）',
+  thinkingFrame !== undefined && Object.keys(thinkingFrame.choices[0].delta).length === 0)
+
+// 停滞兜底：帧数很多但文本没重复
+const stagnFrame = tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: normalThinking, reasoningChunks: 20001 })
+equal('思考帧数超限走停滞兜底', stagnFrame?._thinking_loop?.reason, 'stagnation')
+check('帧阈值维持 20000：正常推理实测到 16005 帧不得误杀',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: normalThinking, reasoningChunks: 16005 }) === undefined)
+
+// 2026-12-15 回归：DeepSeek-V4.1-Flash 1214 长思考尾部也会有短句复读，
+// 但这是正常推理的一部分；Qwen 阈值的守卫绝不能套到它头上。
+const deepseekLoop = normalThinking + 'The user. The system. '.repeat(30)
+check('DeepSeek 重复尾句不触发 Qwen 思考守卫',
+  tongjiRules.thinkingLimitFrame({ model: DEEPSEEK_MODEL, reasoningText: deepseekLoop, reasoningChunks: 7000 }) === undefined)
+check('DeepSeek 正文重复不触发 Qwen 正文守卫',
+  tongjiRules.contentLimitFrame({ model: DEEPSEEK_MODEL, contentText: pseudoText(3000) + loopGram.repeat(12), contentChunks: 900 }) === undefined)
+
+// 关键回归：短 n-gram 的复述不能误判。16 字片段出现 10 次、但每次后缀不同（24 字不重复）
+const shortGram = '这是一段只有十六个字的重复片段内容'
+let shortRepeat = normalThinking
+for (let i = 0; i < 10; i++) shortRepeat += shortGram + '尾' + String(i).padStart(2, '0') + '补充说明'
+check('16 字片段复述不误判（n 固定 24）',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: shortRepeat, reasoningChunks: 1200 }) === undefined)
+
+// 2026-12-15 再修：真实 Qwen4 死循环常把同一段话重写、每次标点略有不同，
+// 字面 24-gram 不重复。归一化（去标点/空白）后 16-gram 必须能兜住。
+const nearGram = '让我们重新审视这个问题的关键在于边界的处理是否严谨'
+const nearSeps = ['。', '，', ' ', '、']
+let nearRepeat = normalThinking
+for (let i = 0; i < 24; i++) nearRepeat += nearGram.slice(0, 12) + nearSeps[i % 4] + nearGram.slice(12) + String(i % 3)
+const nearFrame = tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: nearRepeat, reasoningChunks: 1500 })
+check('变标点近似循环命中归一化检测', nearFrame !== undefined, JSON.stringify(nearFrame))
+equal('归一化命中原因是 repetition', nearFrame?._thinking_loop?.reason, 'repetition')
+check('归一化命中带 normalizedHits 便于排障', (nearFrame?._thinking_loop?.normalizedHits ?? 0) > 18,
+  JSON.stringify(nearFrame?._thinking_loop))
+check('变标点循环字面 24-gram 未达阈值（确系归一化新增能力）', (nearFrame?._thinking_loop?.repeatHits ?? 0) === 0,
+  JSON.stringify(nearFrame?._thinking_loop))
+
+// 模型门控收紧到 Qwen4：其它 Qwen 系同样阈值不得套用。
+check('Qwen3.8 循环不触发 Qwen4 思考守卫',
+  tongjiRules.thinkingLimitFrame({ model: 'Qwen3.8-27B', reasoningText: loopThinking, reasoningChunks: 1500 }) === undefined)
+check('Qwen3-Embedding 循环不触发 Qwen4 思考守卫',
+  tongjiRules.thinkingLimitFrame({ model: 'Qwen3-Embedding', reasoningText: loopThinking, reasoningChunks: 20001 }) === undefined)
+check('无 model 的旧调用不触发 Qwen4 思考守卫',
+  tongjiRules.thinkingLimitFrame({ reasoningText: loopThinking, reasoningChunks: 20001 }) === undefined)
+check('Qwen4 变体名（raccoon/sn-qwen4-max）仍受守卫',
+  tongjiRules.thinkingLimitFrame({ model: 'raccoon/sn-qwen4-max', reasoningText: nearRepeat, reasoningChunks: 1500 }) !== undefined)
+
+// 真实故障形态：Qwen4 空轮（只有思考、零正文零工具）以 length + 零用量收尾，
+// DSH 会把 length 当作截断并自动续写新回合 —— 用户看到的死亡循环就是这条链。
+// 只把 Qwen4 的空轮改写为 stop；有正文/工具、其它模型一律保持原值。
+const emptyLengthMeta = { finishReason: 'length', reasoningChunks: 500, sawContent: false, sawToolCall: false, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } }
+equal('Qwen4 空轮 length 改写为 stop', tongjiRules.finishReason('length', { model: QWEN_MODEL, ...emptyLengthMeta }), 'stop')
+check('Qwen4 有正文的 length 保持 length',
+  tongjiRules.finishReason('length', { model: QWEN_MODEL, ...emptyLengthMeta, sawContent: true }) === 'length')
+check('Qwen4 有工具调用的 length 保持 length',
+  tongjiRules.finishReason('length', { model: QWEN_MODEL, ...emptyLengthMeta, sawToolCall: true }) === 'length')
+check('DeepSeek 空轮 length 保持 length（模型门控）',
+  tongjiRules.finishReason('length', { model: DEEPSEEK_MODEL, ...emptyLengthMeta }) === 'length')
+check('Qwen3.8 空轮 length 保持 length（模型门控）',
+  tongjiRules.finishReason('length', { model: 'Qwen3.8-27B', ...emptyLengthMeta }) === 'length')
+check('其它 finish_reason 不受影响',
+  tongjiRules.finishReason('tool_calls', { model: QWEN_MODEL, ...emptyLengthMeta }) === 'tool_calls')
+
+// 框架只在纯思考阶段调本钩子；这里再守一道，避免别处复用时掐掉正常回答
+check('已有正文时不判思考死循环',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: loopThinking, reasoningChunks: 1500, sawContent: true }) === undefined)
+check('已有工具调用时不判思考死循环',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: loopThinking, reasoningChunks: 1500, sawToolCall: true }) === undefined)
+check('已收 finish_reason 时不判思考死循环',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: loopThinking, reasoningChunks: 1500, sawFinishReason: true }) === undefined)
+
+// 正文死循环：工具闭合标记/表格分隔符被当正文无限刷（spark 系列实测过 19 万字符）
+const normalContent = pseudoText(3000)
+check('正常正文不判死循环',
+  tongjiRules.contentLimitFrame({ model: QWEN_MODEL, contentText: normalContent, contentChunks: 800 }) === undefined)
+const loopContent = normalContent + '</invoke>'.repeat(30)
+const contentFrame = tongjiRules.contentLimitFrame({ model: QWEN_MODEL, contentText: loopContent, contentChunks: 900 })
+check('正文重复命中终止帧', contentFrame !== undefined, JSON.stringify(contentFrame))
+equal('正文终止帧 finish_reason 是 length', contentFrame?.choices?.[0]?.finish_reason, 'length')
+equal('正文终止帧带 _content_loop', contentFrame?._content_loop?.reason, 'repetition')
+check('正文阈值比思考宽（思考那档的重复量在正文里不算死循环）',
+  tongjiRules.contentLimitFrame({ model: QWEN_MODEL, contentText: normalContent + loopGram.repeat(12), contentChunks: 900 }) === undefined)
+let nearContent = normalContent
+for (let i = 0; i < 30; i++) nearContent += nearGram.slice(0, 12) + nearSeps[i % 4] + nearGram.slice(12)
+const nearContentFrame = tongjiRules.contentLimitFrame({ model: QWEN_MODEL, contentText: nearContent, contentChunks: 900 })
+check('变标点正文近似循环命中归一化检测', nearContentFrame !== undefined, JSON.stringify(nearContentFrame))
+check('Qwen3.8 正文循环不触发 Qwen4 正文守卫',
+  tongjiRules.contentLimitFrame({ model: 'Qwen3.8-27B', contentText: loopContent, contentChunks: 900 }) === undefined)
+check('有工具调用时不判正文死循环',
+  tongjiRules.contentLimitFrame({ model: QWEN_MODEL, contentText: loopContent, contentChunks: 900, sawToolCall: true }) === undefined)
+check('已收 finish_reason 时不判正文死循环',
+  tongjiRules.contentLimitFrame({ model: QWEN_MODEL, contentText: loopContent, contentChunks: 900, sawFinishReason: true }) === undefined)
+check('正文 meta 为 null 不判死循环', tongjiRules.contentLimitFrame(null) === undefined)
+
+// 真实语料回归：4 份 Qwen4 实测思考/正文文本不得被判死循环（阈值标定依据）
+check('正常语料不误杀：4096 字纯思考',
+  tongjiRules.thinkingLimitFrame({ model: QWEN_MODEL, reasoningText: pseudoText(4096), reasoningChunks: 1000 }) === undefined)
+
 // ---------------------------------------------------------------- 汇总
+// ---------------------------------------------------------------- 9. 字面量 <image> 转义（tools 与嵌套字符串）
+section('字面量 <image> 转义：tools 与嵌套字符串')
+
+// Qwen 系聊天模板会把 tools 渲染进 prompt：description 里的字面量 <image> 会被上游
+// 当成图片占位符计数。实测（2026-12-13）：1 张真图 + description 含 <image> →
+// 直连网关 400「Prompt has 2 image placeholders but 1 image inputs were provided」。
+const toolImg = {
+  model: 'Qwen4-35B-A3B',
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }],
+  tools: [{ type: 'function', function: { name: 'probe_tool', description: 'see the <image> tag', parameters: { type: 'object', properties: { q: { type: 'string', description: 'the <image> thing' } } } } }],
+}
+const toolOut = tongjiRules.normalizeRequest({ body: toolImg, model: 'Qwen4-35B-A3B' })
+const fn = toolOut.body.tools[0].function
+check('tools description 的 <image> 被转义', fn.description.includes('&lt;image&gt;') && !fn.description.includes('<image>'), fn.description)
+check('tools 参数描述里的 <image> 也被转义', fn.parameters.properties.q.description.includes('&lt;image&gt;'), fn.parameters.properties.q.description)
+check('notes 报告 tools 转义处数', toolOut.notes.some((note) => note.includes('2 处')), JSON.stringify(toolOut.notes))
+
+// 干净 tools 不动
+const cleanTools = body({ tools: [{ type: 'function', function: { name: 'ok_tool', description: 'plain description', parameters: { type: 'object', properties: {} } } }] })
+const cleanOut = tongjiRules.normalizeRequest({ body: cleanTools, model: 'DeepSeek-V4.1-Flash' })
+equal('干净 tools 原样保留', cleanOut.body.tools[0].function.description, 'plain description')
+check('干净 tools 不报转义', cleanOut.notes.length === 0, JSON.stringify(cleanOut.notes))
+
+// 相似但非精确的 token 不误伤（上游只认精确的 <image>）
+const similar = body({ tools: [{ type: 'function', function: { name: 'sim', description: '<imagefoo> and < IMAGE > and <image/> stay', parameters: { type: 'object', properties: {} } } }] })
+tongjiRules.normalizeRequest({ body: similar, model: 'DeepSeek-V4.1-Flash' })
+equal('相似写法不被误转义', similar.tools[0].function.description, '<imagefoo> and < IMAGE > and <image/> stay')
+
+// 嵌套 tool_result 的裸字符串 content 也转义（部分宿主发这种形状）
+const nestedStr = body({ messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'output says <image> here' }] }] })
+const nestedOut = tongjiRules.normalizeRequest({ body: nestedStr, model: 'DeepSeek-V4.1-Flash' })
+check('嵌套 tool_result 字符串 content 被转义', nestedOut.body.messages[0].content[0].content.includes('&lt;image&gt;'), nestedOut.body.messages[0].content[0].content)
+
+// 正文转义回归：字面量 <image> 仍在 messages 路径上被转义
+const msgTok = body({ messages: [{ role: 'user', content: 'look <image> here' }] })
+const msgOut = tongjiRules.normalizeRequest({ body: msgTok, model: 'DeepSeek-V4.1-Flash' })
+check('messages 字面量 <image> 仍被转义', msgOut.body.messages[0].content.includes('&lt;image&gt;'), msgOut.body.messages[0].content)
+
 console.log('\n' + '='.repeat(50))
 console.log('通过 ' + passes + ' 项，失败 ' + failures + ' 项')
 if (failures > 0) {

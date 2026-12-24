@@ -727,6 +727,71 @@ func TestMergeBuiltinModelsBackfillsContextAndThinking(t *testing.T) {
 	}
 }
 
+// A context window this gateway guessed wrong has to be corrected, not just
+// backfilled: 450000 was hard-coded before `/config` was read, and the upstream
+// reports 400000. Since the value is non-zero, the "adopt only when empty" rule
+// leaves it alone — so the correction needs its own path. The console cannot
+// write this field, which is what makes overwriting it safe.
+func TestMergeBuiltinModelsCorrectsTheM3ContextGuess(t *testing.T) {
+	stored := BuiltinModels()
+	for _, model := range stored {
+		if model.ID == "minimax-m3" {
+			model.ContextLimit = 450000
+		}
+	}
+	merged, changed := MergeBuiltinModels(stored)
+	if !changed {
+		t.Fatal("the stale guess should report a change")
+	}
+	for _, model := range merged {
+		if model.ID != "minimax-m3" {
+			continue
+		}
+		if model.ContextLimit != 400000 {
+			t.Fatalf("M3 context = %d, want the upstream's 400000", model.ContextLimit)
+		}
+	}
+
+	// An operator's own number is still left alone: only the exact stale guess
+	// is rewritten.
+	stored = BuiltinModels()
+	for _, model := range stored {
+		if model.ID == "minimax-m3" {
+			model.ContextLimit = 350000
+		}
+	}
+	merged, _ = MergeBuiltinModels(stored)
+	for _, model := range merged {
+		if model.ID == "minimax-m3" && model.ContextLimit != 350000 {
+			t.Fatalf("M3 context = %d, want the stored 350000", model.ContextLimit)
+		}
+	}
+}
+
+// The effort levels are another upstream fact the console cannot edit, so a
+// frozen entry without them adopts the built-in's list.
+func TestMergeBuiltinModelsBackfillsEffortLevels(t *testing.T) {
+	stored := BuiltinModels()
+	for _, model := range stored {
+		model.EffortOptions, model.DefaultEffort = nil, ""
+	}
+	merged, changed := MergeBuiltinModels(stored)
+	if !changed {
+		t.Fatal("a catalogue stripped of its effort levels should report a change")
+	}
+	for _, model := range merged {
+		if model.ID != "minimax-m3.1-flash" {
+			continue
+		}
+		if got := strings.Join(model.EffortOptions, "/"); got != "default/low/medium/high/xhigh/max" {
+			t.Errorf("M3.1-Flash effort options = %s", got)
+		}
+		if model.DefaultEffort != "default" {
+			t.Errorf("M3.1-Flash default effort = %q", model.DefaultEffort)
+		}
+	}
+}
+
 func intStrings(values []int) []string {
 	out := make([]string, len(values))
 	for index, value := range values {
@@ -776,6 +841,8 @@ func TestBuiltinVideoRangesDifferByResolutionOnly(t *testing.T) {
 func TestBuiltinModelsCoverTheUpstreamSelector(t *testing.T) {
 	want := map[string]string{
 		"minimax-agent":      "",
+		"minimax-m4":         "MiniMax-M4",
+		"deepseek-flash":     "DeepSeek-Flash",
 		"minimax-m3.1-flash": "MiniMax-M3.1-Flash",
 		"minimax-m3":         "MiniMax-M3",
 	}
@@ -791,6 +858,97 @@ func TestBuiltinModelsCoverTheUpstreamSelector(t *testing.T) {
 	}
 	for id := range want {
 		t.Errorf("the catalogue has no entry for %q", id)
+	}
+}
+
+// M4 is the newest entry and the only chat model that is plan-only, so the
+// facts routing depends on are pinned here.
+//
+// The plan flag filters the pool before an account is charged; a missing flag
+// would spend a free account's turn on a request the upstream then refuses. The
+// upstream id is what the model object actually selects on — an entry carrying
+// M4's label with someone else's id answers the wrong model at M4's price. And
+// the single context window is stated once (ContextLimit) rather than as a
+// one-element ContextWindows, which would advertise a choice that does not
+// exist.
+func TestBuiltinM4IsPlanOnlyOnBothLanes(t *testing.T) {
+	models := make(map[string]*ModelConfig, len(BuiltinModels()))
+	for _, model := range BuiltinModels() {
+		models[model.ID] = model
+	}
+
+	web := models["minimax-m4"]
+	if web == nil {
+		t.Fatal("M4 is missing from the web catalogue")
+	}
+	if !web.SubscriptionOnly {
+		t.Error("web M4 is plan-only upstream; without the flag a free account is charged and then refused")
+	}
+	if web.UpstreamModel != "MiniMax-M4" {
+		t.Errorf("web M4 upstream = %q, want MiniMax-M4", web.UpstreamModel)
+	}
+	if web.ContextLimit != 1000000 {
+		t.Errorf("M4 context = %d, want 1000000", web.ContextLimit)
+	}
+	if len(web.ContextWindows) != 0 {
+		t.Errorf("M4 offers one window; ContextWindows = %v invents a choice", web.ContextWindows)
+	}
+	if web.ThinkingMode != "forced_on" {
+		t.Errorf("M4 thinking mode = %q, want forced_on", web.ThinkingMode)
+	}
+	if web.DefaultEffort != "max" {
+		t.Errorf("M4 default effort = %q, want max", web.DefaultEffort)
+	}
+	if len(web.EffortOptions) != 5 {
+		t.Errorf("M4 effort options = %v, want the published five", web.EffortOptions)
+	}
+
+	// The Code lane carries the same model id on the other protocol. It is not
+	// marked plan-only: the lane already selects on account kind, and the plan
+	// flag reads a web credential's Token Plan, which an mcode account has not.
+	code := models["mcode-m4"]
+	if code == nil {
+		t.Fatal("M4 is missing from the Code lane")
+	}
+	if code.Upstream != UpstreamMCode || code.UpstreamModel != "MiniMax-M4" {
+		t.Errorf("mcode M4 = %q/%q, want mcode/MiniMax-M4", code.Upstream, code.UpstreamModel)
+	}
+	if code.SubscriptionOnly {
+		t.Error("mcode M4 carries a plan flag the lane does not read and mcode accounts cannot satisfy")
+	}
+}
+
+// DeepSeek-Flash is the other non-agent chat entry in `/config`. Its facts are
+// what the catalogue reports (400K default with a 1M option, forced thinking,
+// default effort `default`), and unlike M4 it carries no plan gate.
+func TestBuiltinDeepSeekFlashMatchesCatalogue(t *testing.T) {
+	var model *ModelConfig
+	for _, candidate := range BuiltinModels() {
+		if candidate.ID == "deepseek-flash" {
+			model = candidate
+			break
+		}
+	}
+	if model == nil {
+		t.Fatal("deepseek-flash is missing from the web catalogue")
+	}
+	if model.Upstream != "chat" || model.UpstreamModel != "DeepSeek-Flash" {
+		t.Errorf("deepseek-flash upstream = %q/%q, want chat/DeepSeek-Flash", model.Upstream, model.UpstreamModel)
+	}
+	if model.SubscriptionOnly {
+		t.Error("DeepSeek-Flash is not plan-only in the catalogue; the gate would hide it from free accounts")
+	}
+	if model.ContextLimit != 400000 {
+		t.Errorf("DeepSeek-Flash context = %d, want 400000", model.ContextLimit)
+	}
+	if got := strings.Join(intStrings(model.ContextWindows), "/"); got != "400000/1000000" {
+		t.Errorf("DeepSeek-Flash windows = %s, want 400000/1000000", got)
+	}
+	if model.ThinkingMode != "forced_on" {
+		t.Errorf("DeepSeek-Flash thinking = %q, want forced_on", model.ThinkingMode)
+	}
+	if model.DefaultEffort != "default" || len(model.EffortOptions) != 6 {
+		t.Errorf("DeepSeek-Flash effort = %q/%v, want default with six options", model.DefaultEffort, model.EffortOptions)
 	}
 }
 

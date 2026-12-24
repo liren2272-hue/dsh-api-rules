@@ -17,27 +17,6 @@
       "health": null
     },
     {
-      "id": "officeace",
-      "label": "OfficeAce",
-      "needsCredential": false,
-      "credentialKind": "managed",
-      "configured": true,
-      "akHint": "",
-      "skHint": "",
-      "baseUrl": "https://modelgw-0009.officeace.cn-southwest-2.huaweicloud-agentarts.com/v2",
-      "authorizationHint": "******************************************************************************************ZjA=",
-      "adminUrl": "http://127.0.0.1:7864/admin?token=officeace-local-admin",
-      "autoLaunched": true,
-      "updatedAt": 1793085055998,
-      "models": 12,
-      "health": {
-        "checked": true,
-        "ok": true,
-        "models": 12,
-        "error": ""
-      }
-    },
-    {
       "id": "cline",
       "label": "Cline (cline2api)",
       "needsCredential": false,

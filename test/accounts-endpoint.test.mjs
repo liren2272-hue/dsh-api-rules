@@ -68,8 +68,7 @@ test('accounts endpoint lists routes with masked hints', async (t) => {
 
 // 自带凭据路由（generic gateway）：卡片存的是「网关地址 + Authorization」，
 // 插件拿它直连上游，不需要本机任何上游进程。
-// 注意：officeace 现在不是这类路由了（它是跳转页形态，账号在 officeace2api 里），
-// 所以这里用一个专门的 gateway 路由来覆盖 credentialed 能力，避免和 UI 语义耦合。
+// 用一个专门的 gateway 路由覆盖 credentialed 能力，避免和 UI 语义耦合。
 test('credentialed route stores endpoint credential, masks it, and keeps it on partial save', async (t) => {
   const tmp = mkdtempSync(join(tmpdir(), 'api-rules-endpoint-'))
   process.env.DSH_HOME = tmp
@@ -95,8 +94,6 @@ test('credentialed route stores endpoint credential, masks it, and keeps it on p
       { id: 'codearts', signer: 'huawei', rules: ['codearts'] },
       // 自带凭据路由：故意保留 upstream，没填凭据时要能回落到它。
       { id: 'gateway', credentialed: true, upstream: 'http://127.0.0.1:7864/v1', apiKey: 'sk-gateway', rules: ['generic'], adminUrl: 'http://127.0.0.1:7864/admin' },
-      // 跳转页路由（officeace 的真实形态）：不 credentialed、不收集密钥，只透出 adminUrl。
-      { id: 'officeace', upstream: 'http://127.0.0.1:7864/v1', apiKey: 'sk-officeace', rules: ['generic'], adminUrl: 'http://127.0.0.1:7864/admin?token=officeace-local-admin' },
       { id: 'cline', upstream: 'http://127.0.0.1:3457/v1', apiKey: 'sk-cline', rules: ['cline'], adminUrl: 'http://127.0.0.1:3457/admin', launch: { command: 'cline-proxy.exe', args: ['-port', '3457'] } },
     ],
   })
@@ -142,14 +139,7 @@ test('credentialed route stores endpoint credential, masks it, and keeps it on p
   assert.ok(!gateway.authorizationHint.includes('Basic'))
   assert.equal(routes.find((r) => r.id === 'codearts').credentialKind, 'aksk')
 
-  // officeace 已回退成「跳转页」形态：不收集密钥，adminUrl 原样透出（含 ?token=）。
-  let officeace = routes.find((r) => r.id === 'officeace')
-  assert.equal(officeace.needsCredential, false)
-  assert.equal(officeace.credentialKind, 'managed')
-  assert.equal(officeace.autoLaunched, false) // 用户自己起的进程，不是插件拉起
-  assert.equal(officeace.adminUrl, 'http://127.0.0.1:7864/admin?token=officeace-local-admin')
-
-  // cline 同为 managed 但由插件自动拉起：autoLaunched 必须能把它和 officeace 区分开。
+  // cline 是插件自动拉起的 managed 路由：autoLaunched 必须能区分。
   const cline = routes.find((r) => r.id === 'cline')
   assert.equal(cline.credentialKind, 'managed')
   assert.equal(cline.autoLaunched, true)
@@ -170,8 +160,6 @@ test('credentialed route stores endpoint credential, masks it, and keeps it on p
   gateway = routes.find((r) => r.id === 'gateway')
   assert.equal(gateway.baseUrl, '')
   assert.equal(gateway.authorizationHint, '')
-  assert.equal((await call(listHandler, get('/api/api-rules/accounts'))).body.routes.find((r) => r.id === 'officeace').adminUrl,
-    'http://127.0.0.1:7864/admin?token=officeace-local-admin')
 })
 
 

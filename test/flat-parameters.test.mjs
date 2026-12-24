@@ -13,7 +13,6 @@
  */
 
 import { hasObjectShell, wrapFlatParameters, normalizeToolParameters } from '../lib/rules/flat-parameters.mjs'
-import { officeaceRules } from '../lib/rules/officeace.mjs'
 import { genericRules } from '../lib/rules/generic.mjs'
 import { clineRules } from '../lib/rules/cline.mjs'
 import { raccoonRules } from '../lib/rules/raccoon.mjs'
@@ -141,10 +140,6 @@ function wrapVia(rules, params) {
   check('负向 type=string：其它参数无损', p.properties.q && p.properties.q.type === 'string')
 }
 {
-  const p = wrapVia(officeaceRules, { type: { type: 'string', enum: ['all', 'journal'] }, q: { type: 'string' } })
-  check('负向 type=object：补壳后 properties.type 保留原对象', p.properties.type && p.properties.type.type === 'string' && JSON.stringify(p.properties.type.enum) === JSON.stringify(['all', 'journal']))
-}
-{
   const pNum = wrapVia(genericRules, { type: 1, q: { type: 'string' } })
   check('负向 type=number：补壳后 properties.type === 1', pNum.properties.type === 1)
   const pArr = wrapVia(clineRules, { type: ['a', 'b'], q: { type: 'string' } })
@@ -155,7 +150,7 @@ function wrapVia(rules, params) {
 {
   const shell = { type: 'object', properties: { detail: { type: 'string', enum: ['summary', 'full'] } }, required: ['x'], additionalProperties: false }
   const before = JSON.stringify(shell)
-  const res = officeaceRules.normalizeRequest({ body: { model: 'm', messages: [], tools: [{ type: 'function', function: { name: 'c', parameters: JSON.parse(before) } }] } })
+  const res = genericRules.normalizeRequest({ body: { model: 'm', messages: [], tools: [{ type: 'function', function: { name: 'c', parameters: JSON.parse(before) } }] } })
   equal('合规外壳逐字节未改', JSON.stringify(res.body.tools[0].function.parameters), before)
   check('合规外壳不写补壳 notes', !res.notes.some((n) => n.includes('flat tool parameter')))
 }
@@ -163,7 +158,7 @@ function wrapVia(rules, params) {
 // E. ---------------------------------------------------------------- 所有 provider 都接了同一份 wrap
 {
   const providers = [
-    ['officeace', officeaceRules], ['generic', genericRules],
+    ['generic', genericRules],
     ['cline', clineRules], ['raccoon', raccoonRules], ['codearts', codeartsRules],
   ]
   for (const [name, rules] of providers) {

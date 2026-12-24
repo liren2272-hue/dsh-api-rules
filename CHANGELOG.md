@@ -1,5 +1,154 @@
 # 更新日志
 
+## 1.1.0 — 2026-12-24
+
+### 修复：同济 VPN 隧道被网关踢下线后插件状态机卡在 up，不再自动重拨
+
+外网实测：openconnect 因网关重连分配了不同的 Legacy IP 导致 Cookie 失效并退出
+（`Reconnect gave different Legacy IP address` → `Cookie was rejected by server; exiting.`），
+但插件内存里的 `vpnState.state` 仍停在 `up`，`throttle()` 直接短路，
+空闲断开定时器也没能复位，后续同济请求全部 503 `network_blocked` 且不再触发拨号。
+
+- `lib/rules/tongji.mjs`：新增 `verifyUpOrReset()`，在 `state === up` 分支先用
+  `probeTunnel({ timeoutMs: 1500 })` 核验真实隧道；通了才续命 idle timer，
+  不通则停残留 openconnect、取消空闲定时器、复位 `state=down` 与 `tunnelCache`、
+  记 `lastResult.reason=tunnel_lost`，落入正常重拨流程。`throttle()` 与
+  `ensureTunnelForThirdParty()` 两处均接线，语义保持一致。
+- `test/tongji-vpn.test.mjs`：补 3 项离线回归（隧道存活放行、假 up 复位并停残留、
+  非 up 不探测），18/18 通过。
+- `lib/compaction-layer.mjs`：探针日志路径改由 `os.homedir()` 拼接，去掉本机绝对路径。
+- 同步 `package.json` 版本 `1.0.66 → 1.1.0`；CHANGELOG 文档中的本机路径改 `~/.dsh/`。
+
+## 1.0.66 — 2026-12-17
+
+### 修复：模型正文里泄漏 `<act tokens="0" type="text">m01988</act>` 引用标签
+
+Qwen4（以及个别同类模型）会在回答正文里凭空吐出 DSH 内部引用标签
+`<act …>mNNNNN</act>`，这些标签不是任何插件注入的（已对 asar 全量复核：
+`tokens="` / `acp tokens` / `mNNNN` 在应用代码里零命中），而是模型从训练/历史
+上下文学来的噪声，于是原样出现在聊天正文里。
+
+- 新增 `lib/rules/content-tags.mjs`：`stripContentTags()` 做整段正则清洗，
+  `ContentTagBuffer` 做流式增量清洗——对「半截标签」先扣住不放，等闭合再决定，
+  避免 `<act` 已下发后闭标签散架成 `</act>` 残留。`finish()` 恒返回空串，
+  收尾时把未闭合的半截标签一并丢掉。
+- 判定收紧，防误伤正文：属性区必须是 `key="value"` 形态；纯 `<act>`（如代码里的
+  字面量）只在紧跟 `mNNNNN` 引用号时才剥；未命中任何标签时正文**字节不变**
+  （Markdown 空行是排版语义，不能被「合并空行」误改）。
+- `lib/proxy.mjs`：流式路径在 `normalizeDelta` 之后、统计 `sawContent` 之前接入
+  buffer，流结束调 `finish()`；非流式（含 SSE 聚合后的 `message`）整段清洗。
+- 测试：`lib/rules/content-tags.test.mjs` 11 项全绿（含跨帧切分、逐字符到达、
+  Markdown/代码块/`<act>` 字面量不误伤）；端到端用真实 `createProxy` + mock 上游
+  验证流式与非流式两路输出一致且无残留标签。
+
+## 1.0.65 — 2026-12-16
+
+### 修复：Qwen4 空轮 length→stop 守卫在 5 条非主 SSE 路径上静默失效
+
+1.0.64 虽然在 `finishReasonOf` 上加了 meta 参数，但 6 个调用点里只有主 SSE 循环
+真正传了 meta；其余 5 处仍是裸调，规则包的 Qwen4 空轮判定拿不到 `model` /
+`sawContent` / `sawToolCall` / `reasoningChunks`，于是「只烧思考、零正文零工具、
+length + 零用量收尾」在换一条路径时又会被 DSH 当成截断自动续写，死亡循环复发。
+
+- `lib/proxy.mjs`：新增 `finishMetaOfMessageChoice`，覆盖「上游忽略 stream=true
+  直返 JSON」与「非流式 collectJson」两条路径；pump（空流重试）与续推两条流路径
+  分别补上自己的 `reasoningChunks` / `sawContent` / `sawToolCall` meta；SSE 聚合
+  `aggregateSse` 也用已累积的正文/工具/思考状态构造 meta。至此 6 个调用点全部传 meta。
+- 续推路径额外新增 `retryReasoningChunks` 计数，否则纯思考续推轮仍会因 meta 里
+  `reasoningChunks=0` 而逃过守卫。
+- 测试：`test/tongji-loop.e2e.test.mjs` 新增场景 G/H/I（非 SSE JSON、collectJson、
+  aggregateSse，含 DeepSeek 门控与有正文 length 的反例），42 项全绿；
+  `test/tongji.test.mjs` 130 项全绿、`test/tongji-e2e.test.mjs` 17 项全绿。
+
+## 1.0.64 — 2026-12-15
+
+### 修复：同济 Qwen4 空轮 length 引发的死亡循环（守卫严格只作用于 Qwen4）
+
+回放 2026-12-15 会话里 11 条真实 Qwen4 故障样本后确认：它们不是「字面 24-gram
+反复 8 次」也不是帧数爆炸，而是**只烧思考、零正文零工具、以 finish_reason:'length'
++ 零用量收尾**。DSH 把 length 当「被截断」自动续写新回合，于是每轮重复烧思考，
+用户看到的就是死亡循环。11 条的重复次数/帧数全部低于 1.0.61/1.0.63 的任何阈值，
+原守卫解释不了这些截断。
+
+- `lib/rules/tongji.mjs`：`finishReason(value, meta)` 新增空轮判定——仅 Qwen4
+  且 `length` + 无正文 + 无工具调用 + 有思考帧时改写为 `stop`，切断 DSH 续写链；
+  有正文/工具调用的正常 length、其它模型一律不变。
+- **模型门控收紧到 Qwen4**：`LOOP_GUARD_MODEL_RE` 从 `/qwen/i` 改为只匹配
+  `qwen4` / `sn-qwen4-max`，Qwen3.8 / Qwen3-Embedding / DeepSeek 等不再受影响，
+  遵守「只有这个模型有问题」的约束。
+- `lib/proxy.mjs`：`finishReasonOf` 把「是否只有思考」等 meta 传给规则包；
+  空流重试的 pump 路径补上与主循环同构的 `thinkingLimitFrame` 调用
+  （此前只有正文守卫）。
+- 保留 1.0.61 的字面/归一化复读快路径；停滞阈值维持 20000 帧——真实故障只有
+  6000 帧而正常长思考实测到 16005 帧，帧阈值不是区分器，不能再下调。
+- 测试：`test/tongji.test.mjs` 130 项全绿；`test/tongji-loop.e2e.test.mjs` 34 项全绿，
+  新增场景 F（真 HTTP 链路：Qwen4 空轮 length → stop、DeepSeek 保持 length）。
+
+## 1.0.63 — 2026-12-15
+
+### 修复：Qwen 思考死循环守卫误伤 DeepSeek-V4.1-Flash（1214 长思考被改写为 length）
+
+`lib/rules/tongji.mjs` 的 `thinkingLimitFrame` / `contentLimitFrame` 阈值是用 Qwen4-35B-A3B
+语料标定的，但此前没有模型门控，**对所有 tongji 模型生效**。DeepSeek-V4.1-Flash 1214 的长
+思考尾部会出现 `The user. The system. The read.` 这类短句复读（属于正常推理的一部分），
+尾部 24-gram 重复次数达到 9（阈值 >8）时会被守卫主动掐断，并伪造成 `finish_reason:"length"`，
+在 DSH 里表现为「思考到一半突然被截断」。实测同一请求直连上游正常返回 stop，只有代理路径
+被改写；SSE 收尾带 `_thinking_loop:{reason:"repetition",repeatHits:9}`。
+
+- `lib/proxy.mjs`：思考/正文守卫的四处 meta（`limitMeta`、`contentMeta`、pump 路径、续推路径）全部补传 `model`，让规则包能按模型决定守卫是否适用；空字符串 `reasoning_content` 不再计入思考帧数，避免心跳帧把停滞阈值推高。
+- `lib/rules/tongji.mjs`：新增 `isLoopGuardModel(model)`（仅 `/qwen/i` 命中），两个钩子在不
+  匹配时直接返回 `undefined`；无 `model` 的旧调用/单测同样不启用，避免误伤。
+- `lib/upstreams.mjs` 无需改代码；`~/.dsh/.api-rules/upstreams.json` 的 tongji
+  条目补 `timeoutMs: 600000`（原走默认 120s），避免 max 档长思考被网络超时误伤。
+- 测试：`test/tongji.test.mjs` 增加 DeepSeek 回归（重复尾句/正文不触发）；
+  `test/tongji-loop.e2e.test.mjs` 增加场景 D（DeepSeek 重复思考后仍 stop，上游帧不被提前 cancel）。
+
+## 1.0.62 — 2026-12-15
+
+### 修复：image-offload 不再被压缩权接管层停用（图片会话超预算死锁）
+
+`lib/compaction-layer.mjs` 的 `COMPACTION_PACKAGES` 原先把 `@deepseek-ai/dsh-compaction-image-offload` 一并停用。
+该插件是 pi-ai 等 image-capable 路由图片超预算（`IMAGE_OFFLOAD_REQUIRED`）时唯一的接管者：停用后，
+图片多的会话每次请求都以 "pi-ai request images exceed the route image budget; N more oldest occurrence(s)
+must be offloaded." 结束且无法重试（实例：2026-12-15 session-a3aaa02f，167 张图，turn15/16 连续失败）。
+现将其移出停用名单——bili 独占 compress/剪枝的格局不变，仅保留图片超预算的原生兜底。
+## 1.0.61 — 2026-12-13
+
+### 修复：同济 Qwen4 思考死循环（规则层主动掐断）
+
+`Qwen4-35B-A3B` 在长推理里会退化成「同一段话反复重写」：思考帧不停、正文永远不来，
+客户端无限转圈，只能手动取消。这不是请求错也不是网络问题，唯一的止损点是
+**在流式过程中认出来并主动结束这一轮**。
+
+框架（`lib/proxy.mjs`）早已留好钩子：未收尾时逐帧调用 `thinkingLimitFrame`（思考阶段）与
+`contentLimitFrame`（正文阶段），返回非 `undefined` 的帧即由 `terminateStreamWithFrame`
+写出该帧 + `[DONE]` + `reader.cancel()`。缺的只是规则包里的判定——`lib/rules/cline.mjs`
+有思考钩子，`tongji.mjs` **两个都没有**，且**没有任何规则包**实现正文钩子。
+
+- `lib/rules/tongji.mjs` 新增 `thinkingLimitFrame(meta)`：尾窗 1000 字内 24 字片段重复 >8 次
+  → 死循环；思考帧 >6000 仍无正文/工具调用 → 停滞兜底。收尾帧 `finish_reason:'length'`
+  （OpenAI 标准枚举，客户端一定认识），附 `_thinking_loop:{reason,repeatHits,reasoningChunks,reasoningChars}`。
+- 新增 `contentLimitFrame(meta)`：尾窗 1200 字内 24 字片段重复 >16 次 → 死循环。阈值刻意比
+  思考宽一倍——正文里合法的重复（枚举、表格、代码、工具闭合标记）远多于思考，误杀代价是
+  用户拿到半截答案。附 `_content_loop` 元数据。
+- 抽出共用函数 `tailRepeatCount(text, window, n, threshold)`：只扫尾部，因为死循环的特征是
+  「此刻正在重复」，历史里的偶发复述不该管也管不了。
+- 两个钩子都自己再守一道 `sawContent/sawToolCall/sawFinishReason`：框架只在对应阶段调用，
+  但钩子可能被续推流或测试复用，多一道守卫不会把正常回答掐掉。
+
+**阈值不是拍脑袋**：用 4 份真实 Qwen4 思考语料（最长 14736 字，含数学硬推理、穷举、
+自证矛盾、`reasoning_effort=high`）做滑窗统计，正常语料 24 字片段最多重复 **3 次**
+（数学推理反复验算同一式子），阈值 8 有 2.6 倍余量；把 n 缩到 16 则数学语料立刻到 **10 次**
+——短 n-gram 会把合法复述误判成死循环，故 n 固定 24。
+
+- 新增 `test/tongji-loop.e2e.test.mjs`（17 项）：真 HTTP 链路 + 假上游，证明「上游无限刷重复
+  思考时客户端真的在有限时间内收到 `length` 收尾 + `[DONE]`」，且**正常长思考不被误杀**、
+  正文死循环同样兜得住。只测纯函数证明不了这件事——用户的问题是「流不结束」。
+- `test/tongji.test.mjs` 新增第 10 节（22 项）：终止帧形状、`finish_reason` 枚举、守卫分支、
+  16 字片段复述不误判、正文阈值比思考宽、真实语料 4096 字不误杀。全量 103 项通过。
+- 夹具生成器用 xorshift32 而非 LCG：LCG 低位周期性太强，16 词表会在 4000 字里凑出规律的
+  24 字片段，把「正常文本」样本自己弄成假死循环（实测 LCG 版本首轮就红）。
+
 
 ### 修复：动态上游卡片输入框无法填入内容（intern-ai / tongji）
 

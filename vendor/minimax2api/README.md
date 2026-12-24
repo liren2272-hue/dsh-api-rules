@@ -54,7 +54,7 @@
 
 **签到与积分**
 
-- 后台按天自动给账号签到，结果直接落在号池列表的「签到」「积分」两列。**默认关闭**，需在「系统设置 → 签到」启用；刷新积分时同步回来的套餐名决定「订阅」列，也决定 H3 / H3-Max 能不能调度到该账号
+- 后台按天自动给账号签到，结果直接落在号池列表的「签到」「积分」两列。**默认关闭**，需在「系统设置 → 签到」启用；刷新积分时同步回来的套餐名决定「订阅」列，也决定 H3 / H3-Max / M4 能不能调度到该账号
 - 国内站与国际站账号均支持签到
 - 零积分账号在请求中自动跳过（带新鲜期，过期后重新参与调度）。这是 **opt-in**，默认关
 - 支持单账号「立即签到」/「刷新积分」与一键全部签到
@@ -171,8 +171,11 @@ cn:eyJhbGciOiJIUzI1NiIs...
 不想手动抓 JWT 时，可以让服务端这台机器上的真实 Chrome 帮你登：
 
 1. 管理台 → **号池管理** → 添加账号 → 「**浏览器登录**」
-2. 服务端机器上会弹出一个真实 Chrome 窗口，人工登录 MiniMax
-3. 登录完成后自动抓取 `localStorage._token` 并加入号池（region 按手机号区号自动判定）
+2. 选择 **登录站点** 与区域：Agent 网页（`agent.minimax.io` / `agent.minimaxi.com`，默认）或 Code 网页（`code.minimax.io` / `code.minimax.cn`）
+3. 服务端机器上会弹出一个真实 Chrome 窗口，人工登录 MiniMax
+4. 登录完成后自动抓取 `_token` 并加入号池（region 按手机号区号自动判定）
+
+> 两个站点共用同一账号体系与 `_token`，入库后都是普通 `token` 类型账号。Agent 网页由前端把令牌写进 `localStorage._token`；Code 网页的入口是 `/auth/login` → 账号站 `/oauth2/authorize` → `/unified-login` → `/auth/callback`，回调在服务端换取令牌后写入 `_token` cookie，前端启动时再复制到 localStorage。桥会优先读 `localStorage._token`，读不到时回退读 `_token` cookie，所以两种站点都能自动识别登录完成。
 
 前置条件：**运行本服务的机器**上有 Chrome、Node 22+，且浏览器登录桥已启动：
 
@@ -182,8 +185,10 @@ node tools/browser-login-bridge.mjs --port 8766
 
 > 用启动脚本运行时**会自动拉起**这个桥，不用手动执行。
 
+> 自动密码登录需要 `playwright-core`。桥会依次尝试 `BRIDGE_PLAYWRIGHT_MODULE`、仓库内或全局安装的 `playwright-core` / `playwright`、`NODE_PATH`，最后是 `/opt/venice2api/node_modules/playwright-core`。Windows 上可执行 `npm install -g playwright-core`，或把 `BRIDGE_PLAYWRIGHT_MODULE` 指向安装目录；找不到 Playwright 时自动登录会退回原始 CDP 驱动，可能被登录页的机器人校验拒绝。
+
 - 桥用的代理默认取「系统设置 → 上游 → 代理」，可在登录时临时覆盖。
-- 登录态会**复用**（同一个 profile），下次打开通常已经是登录状态。
+- 登录态会**复用**（同一个 profile），下次打开通常已经是登录状态；自动重登会先清掉上一个账号的 cookie/localStorage，避免串号。
 - **限制**：没有图形界面的服务器不适用；从局域网其它设备访问管理台时，登录窗口仍然开在**服务端机器**上，而不是你当前操作的设备上。
 
 ### 自动重登（凭证续命）
@@ -193,8 +198,9 @@ web 端令牌（JWT）里的 `exp` 一到，所有调用都会 401，而且**过
 在账号里填一份**登录邮箱/手机号 + 密码**并打开「自动重登」，后台就会：
 
 - 令牌到期前 **72 小时**自动经浏览器桥接器登录一次，换回新令牌；
-- 已经 `invalid` 的账号每 **30 分钟**重试一次（每次失败后间隔 30 分钟，避免拿着错密码打转）；
+- 已经 `invalid` 的账号从 **30 分钟**开始重试；连续失败会翻倍（30 分钟 → 1 小时 → 2 小时 → 4 小时 → 8 小时封顶），避免坏密码把登录桥打满；
 - 新令牌先调 `/v1/api/user/info` 验证，验证通过才替换旧的——失败不会覆盖还能用的令牌；
+- 重登前后会比较令牌里的 `user.id`：如果桥返回的是另一个账号的令牌，会拒绝替换并记录错误；账号在 MiniMax 侧被重新注册导致 `user.id` 变化时，需要手动粘贴新令牌或重新登录一次；
 - 结果写在账号的「上次自动重登」里，控制台行菜单也有「**重新登录**」可手动触发一次。
 
 前提与边界：
@@ -203,6 +209,35 @@ web 端令牌（JWT）里的 `exp` 一到，所有调用都会 401，而且**过
 - 登录页要求验证码、或该账号还**没设置过密码**时，自动登录会失败并把原因写在账号上；这类账号要先人工登录一次、在网页端设好密码。
 - ⚠️ 密码**明文保存在数据目录的 `app.json` 里**（和令牌同级），只用于自动重登，不会出现在任何 API 返回或导出文件里。请把 `data/` 当密钥目录看待。
 - 自动重登只换令牌，不改密码；在网页端改了密码后，要回控制台更新一次。
+
+### MiniMax Code 账号（OAuth 设备码）
+
+除了 web 端 JWT，号池还能放 **MiniMax Code 桌面端**的账号。它和 web 账号是两条互不相通的通道：web 账号用 `token` + `x-signature`/`yy` 调 `/minimax-cloud` 和 `/matrix`；Code 账号用 OAuth bearer 调 `/mavis/api/v1/llm/v1/messages`（Anthropic Messages 协议），**不需要签名头**。调度按账号类型分池，两种账号不会串用。
+
+> 注意区分：**`code.minimax.io` 网页版**走的是普通 web JWT（`/auth/login` 的 OAuth 授权码流程，同 `agent-minimax` 客户端），用「浏览器登录 → 登录站点：MiniMax Code 网页」入库即可，属于 `token` 类型账号；下面这套 OAuth 设备码属于**桌面端**，对应 `mcode-*` 模型通道。
+
+三种入场方式（都要管理台登录）：
+
+```bash
+# 1) 设备码：返回 userCode + 链接，浏览器里授权后自动落库
+curl -X POST http://127.0.0.1:8080/admin/api/accounts/mcode/device \
+  -H "Authorization: Bearer <管理台会话>" -d '{"region":"global"}'
+# 轮询结果（status: pending / authorized / denied / expired）
+curl http://127.0.0.1:8080/admin/api/accounts/mcode/device/<id> -H "Authorization: Bearer <管理台会话>"
+
+# 2) 粘贴 token（只要 accessToken 即可，校验走模型列表）
+curl -X POST http://127.0.0.1:8080/admin/api/accounts/mcode/token \
+  -H "Authorization: Bearer <管理台会话>" \
+  -d '{"accessToken":"mmoat_...","refreshToken":"mmort_...","region":"global"}'
+
+# 3) 从本机桌面端导入（默认只读校验，不动原凭据）
+curl -X POST http://127.0.0.1:8080/admin/api/accounts/mcode/import-local \
+  -H "Authorization: Bearer <管理台会话>" -d '{}'
+```
+
+> ⚠️ **`refresh=true` 会轮换凭据**。OAuth 刷新成功后旧的 refresh token 立即失效，也就是**把正在用这份凭据的桌面端顶下线**。所以粘贴/导入默认只做「模型列表」校验，不刷新；只有明确想接管那份凭据时才加 `"refresh":true`，并且在桌面端重新登录一次。账号详情里的 `tokenExpiresAt` 来自签发时返回的 `expires_in`（约 12 小时），网关会在到期前 10 分钟自动续期。
+
+模型条目也由上游决定。控制台「模型」页的 **同步 MiniMax Code 模型**（`POST /admin/api/models/mcode-sync`）会读 `/mavis/api/v1/models` 并对齐 `mcode-*` 条目：按上游模型 id 匹配，只重写上下文/思考/effort 等能力参数，保留你改过的名称、启用状态与计数；上游删掉的模型会被**停用**而不是删除。
 
 ### 调用
 
@@ -233,16 +268,23 @@ curl http://127.0.0.1:8080/v1/messages \
 | 模型 ID | 类型 | 说明 |
 | --- | --- | --- |
 | `minimax-agent` | chat | 通用 Agent，自动规划并调用工具（默认） |
+| `minimax-m4` | chat | 新一代旗舰，原生多模态（图/视频输入），上下文 **1M**；强制思考、默认 `max` 档；**仅限 M Plan 订阅账号** |
+| `deepseek-flash` | chat | DeepSeek-Flash-1214，强制思考；上下文 **400K / 1M**，effort 默认 `default` |
 | `minimax-m3.1-flash` | chat | 最新旗舰 Flash，强制思考；上下文 **512K / 1M** |
 | `minimax-m3` | chat | 上一代旗舰，思考可开关；上下文 450K |
+| `mcode-m4` | chat | **MiniMax Code 通道**（OAuth bearer + Anthropic Messages），M4，1M 上下文 |
+| `mcode-m3.1-flash` | chat | **MiniMax Code 通道**（OAuth bearer + Anthropic Messages），M3.1 Flash，512K / 1M |
+| `mcode-m3` | chat | **MiniMax Code 通道**，M3，思考可开关 |
 | `minimax-image` | image | 图像生成 |
 | `minimax-h3` | video | H3.0，质量优先，**仅限订阅账号（Token Plan）**，**768P / 2K** |
 | `minimax-h3-max` | video | H3 Max，约 20 秒完成（唯一能同步返回的），**仅限订阅账号（Token Plan）**，**480P / 768P** |
 | `minimax-hailuo-2-3` | video | Hailuo 2.3，成本更低，输出无声视频 |
 
+> **M4 为订阅专享（2026-12 上线）。** 网页通道的 `minimax-m4` 与 H3 一样带订阅标记：网关只把它调度到有有效订阅（M Plan，原 Token Plan）的账号，没有订阅账号时直接 503。M4 的 `mcode-m4` 条目**不**单独打订阅标记——Code 通道本来就按账号类型筛选，而且订阅读数来自网页账号的 Token Plan 字段，mcode 账号不携带该字段。
+>
 > **H3 / H3-Max 已改为订阅专享（2026-10）。** 网关只把这两个模型调度到有有效 Token Plan 的账号；免费账号调用会被上游扣掉一轮再拒绝，所以号池在租账号之前就过滤掉它们。没有任何订阅账号时直接返回 **503**，不会去试免费号。号池页的「订阅」列显示 Token Plan 档位与到期时间（`token_plan_tier` / `token_plan_expires_at`），到期日已过的账号标「已过期」且不再算订阅；没同步过余额的账号显示「未同步」。这条判定和筛选、调度共用同一份读数，由「刷新积分」及后台轮询从上游同步。
 >
-> 订阅模型使用套餐额度，因此这两个模型不受「零积分跳过」开关影响——该开关只读积分余额，而订阅消耗的不是它。
+> 订阅模型使用套餐额度，因此这些模型不受「零积分跳过」开关影响——该开关只读积分余额，而订阅消耗的不是它。
 
 **每个模型 ID 都能在 `/v1/chat/completions` 上用**，因为 OpenAI 的 `/v1/models` schema 里没有任何字段能表达「这是图像模型」——客户端会把列表里的每个 id 都当成对话模型填进下拉框。所以本网关的原则是：**列出来的就能用**。
 
@@ -254,7 +296,7 @@ curl http://127.0.0.1:8080/v1/messages \
 
 > chat 类模型的 ID **最终打的都是同一个上游 Agent**，但条目现在会真的把上游模型名发出去（消息体里的 `model` 对象，`provider_id` + `model_id`）。上游模型选择器的形状取自客户端 bundle，不再是猜的；「系统设置 → 上游 → `model` 字段模板」仍然优先，配了就按模板发。
 >
-> 清单以上游 `/minimax-cloud/api/v1/config` 为准。M3.1-Flash 转正后 M2.7 / M2.7-highspeed 已从该接口消失，内置条目同步删除；**存量安装里残留的旧条目也会在启动时清掉**（有用量记录的同样清理——审计日志仍保留每次调用所用的模型与 token，不会丢历史）。
+> 清单以上游 `/minimax-cloud/api/v1/config` 为准（该接口公开，不带令牌即可读；`code.minimax.io` 与 `agent.minimax.io` 返回同一份目录）。M3.1-Flash 转正后 M2.7 / M2.7-highspeed 已从该接口消失，内置条目同步删除；**存量安装里残留的旧条目也会在启动时清掉**（有用量记录的同样清理——审计日志仍保留每次调用所用的模型与 token，不会丢历史）。M4 与 DeepSeek-Flash 已在目录中上线，内置条目已同步补入；存量安装在启动时自动补齐，已关掉的条目不会被重新打开。
 
 ### 会话与记忆
 
@@ -276,8 +318,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
        "messages":[{"role":"user","content":"你好"}]}'
 ```
 
-- `thinking`（boolean）：`true` 开、`false` 关。`minimax-m3` 可开关；`minimax-m3.1-flash` 上游强制开启，传 `false` 也仍然会思考。不传则用上游默认。
-- `context_window`（number）：`minimax-m3.1-flash` 支持 `512000` / `1000000`，其它值**就近取整**而不是报错（1M 更费额度）；`minimax-m3` 只有 450000，传别的值会落回它。不传用模型默认。
+- `thinking`（boolean）：`true` 开、`false` 关。`minimax-m3` 可开关；`minimax-m4` / `deepseek-flash` / `minimax-m3.1-flash` 上游强制开启，传 `false` 也仍然会思考。不传则用上游默认。
+- `reasoning_effort`（string）：上游 `thinking.effort`，`minimax-m3.1-flash` 与 `deepseek-flash` 接受 `default` / `low` / `medium` / `high` / `xhigh` / `max`；`minimax-m4` 只有 `low` / `medium` / `high` / `xhigh` / `max` 五档，默认 `max`。大小写不敏感；不在列表里的值会落回该模型的默认档（M4 落回 `max`，DeepSeek-Flash 落回 `default`）而不是报错。不传则不发这个字段，用上游默认。
+- `context_window`（number）：`minimax-m3.1-flash` 支持 `512000` / `1000000`，`deepseek-flash` 支持 `400000` / `1000000`，其它值**就近取整**而不是报错（1M 更费额度）；`minimax-m4` 只有 1M 一档，传任何值都发 `1000000`；`minimax-m3` 只有 400000，传别的值会落回它。不传用模型默认。
 - `/v1/messages` 用 Anthropic 自己的写法：`"thinking":{"type":"enabled"}`，映射到同一个 `variant`。
 
 ### 视频生成
@@ -415,11 +458,19 @@ MiniMax Agent 没有公开 API，这里是把它 Web 端的调用方式复刻出
 | `token` | 账号的 JWT |
 | `x-timestamp` | 当前 Unix 秒 |
 | `x-signature` | `MD5(秒级时间戳 + 静态盐 + 请求体)` |
-| `yy` | `MD5(encodeURIComponent(完整URL) + "_" + 请求体 + MD5(毫秒级时间戳) + "ooui")` |
+| `yy` | `MD5(encodeURIComponent(path + query) + "_" + yyBody + MD5(毫秒时间戳) + "ooui")` |
 
-`x-signature` 与 URL 无关；**`yy` 绑定了完整 URL**，而 URL 的 query 里装着指纹字段。所以 **query 的参数顺序也是协议的一部分**——实现里没用 `net/url` 的 `Values.Encode()`（会按键排序），而是按固定顺序手工拼接。
+`x-signature` 与 URL 无关。`yy` 有三个容易踩的点，任何一个错了都只得到一句不指向任何原因的 `invalid signature`：
 
-> Go 的 `url.QueryEscape` 不能替代 JS 的 `encodeURIComponent`（空格、`~`、`!*'()` 的处理正好相反），所以后者是照着 JS 语义自己实现的，并有逐字符单元测试钉住。
+1. **签的是 path + query，不是完整 URL。** 前端 axios 把 `baseURL` 与 `url` 分开保存，签名函数拿到的只有 `url`。协议里“域名不参与签名”。
+2. **时间戳是毫秒，但被截断到秒**（`Date.parse(new Date().toString())`），例如 `1794579564000`；同一个读数除以 1000 就是 `x-timestamp`。
+3. **签名用的 query 和线上 URL 的 query 不是同一个字符串。** 前端用 `new URLSearchParams(对象)` 生成待签名串，`null`/`undefined` 会被打印成字面量 `null`/`undefined`；而 axios 真正发请求时会把它们丢掉。所以签名串里有 `uuid=null`、`op_ticket=undefined`、`token=null`，线上 URL 里没有。
+
+`yyBody` 也不是请求体：GET 恒为 `"{}"`；无 body 的 POST 同样为 `"{}"`；只有带 body 的 POST 才用 `JSON.stringify(body)`。
+
+query 的参数顺序同样是协议的一部分——实现里没用 `net/url` 的 `Values.Encode()`（会按键排序），而是按固定顺序手工拼接。
+
+> Go 的 `url.QueryEscape` 不能替代 JS 的 `encodeURIComponent`（空格、`~`、`!*'()` 的处理正好相反），所以后者是照着 JS 语义自己实现的，并有逐字符单元测试钉住。而 query 值本身用的是 `URLSearchParams` 的编码（空格变 `+`），两者不能混用。
 
 ### 账号身份与出口 IP
 
@@ -461,9 +512,11 @@ GET /minimax-cloud/api/v1/channel/connections
 
 ### 流式解析
 
-适配器**按 payload 字段分流，不依赖上游的事件类型编号**：判断依据是 payload 里出现了 `msg_content` 还是 `reasoning_content`，未知帧安全跳过。上游重新编号不会让解析器静默失效。
+适配器**按 payload 字段分流，不依赖上游的事件类型编号**：判断依据是 payload 里出现了 `msg_content` 还是 `thinking_content`，未知帧安全跳过。上游重新编号不会让解析器静默失效。
 
 一个容易踩的坑：上游为**每条**消息发两帧——`agent_message_chunk` 是增量流（正文的唯一来源），`agent_message` 是整条重述（含 `role: "user"` 的请求回显）。只认 `msg_content` 键名而不看容器和角色，就会把**人设和全部历史跟着答案一起返回**，并把答案说两遍。适配器按容器分流，回显帧直接丢弃。
+
+`agent_message_chunk` 里的 `tool_calls[]`（`id` / `name` / `args` / `argsDelta` / `status` / `result` / `durationMs`）会被收集进 `Result.ToolCalls`，按 `id` 合并。这些是 **Agent 自己的工具调用**（视频插件、搜索等），不是调用方声明的函数，所以不会作为 OpenAI `tool_calls` 回吐给客户端——那会把一个客户端从未注册过的函数名塞给它。要观测原始帧用 `Options.OnFrame`。
 
 ---
 
@@ -536,7 +589,7 @@ frontend/
   src/features/         各功能页（含 docs 接口文档页）
   src/shared/           API 客户端、鉴权、i18n、工具
 tools/                  自检脚本（冒烟 / 契约 / 字段 / 签到 / 渲染 / 主题 / 密钥扫描）
-  browser-login-bridge.mjs  浏览器登录桥：驱动真实 Chrome 抓 _token
+  browser-login-bridge.mjs  浏览器登录桥：驱动真实 Chrome 抓 Agent / Code 网页的 _token
   theme.mjs             主题 / 文档语言适配检查
   stub_upstream.py      桩上游：答握手与消息流，落盘收到的参数块
   video_matrix.py       视频参数全矩阵（配桩使用，不消耗积分）

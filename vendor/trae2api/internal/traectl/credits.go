@@ -17,7 +17,7 @@ import (
 //
 // 这些接口与 chat 走**不同的鉴权头**：chat 用 Authorization + X-Cloudide-Token
 // 且带全套指纹头；UG 接口只需 `Authorization: Cloud-IDE-JWT <token>` +
-// `x-device-id: <数字设备ID>`（注意是**数字 ID**，不是 chat 用的 sha256 派生值）。
+// `x-device-id: <数字设备ID>`。
 // 混用会 401。
 //
 // 全部端点在真实账号上实测可用（见 README「协议要点」）。
@@ -91,6 +91,31 @@ type EntUsage struct {
 	Packs []EntitlementPack `json:"user_entitlement_pack_list"`
 }
 
+// Plan 按权益包推断账号档位："free" / "paid"（未知时返回 ""）。
+//
+// 判据：权益包（user_entitlement_pack_list）的 display_desc。
+// 上游给免费档的包写的是「免费」（测试样例见 credits_test.go 的 TestEntUsageParsing），
+// 只要出现一个不是免费包（如「Pro 会员」「积分包」）就是付费账号；
+// 一个包都没有也按免费处理（没有付费权益）。
+//
+// 这是给 /v1/models 做「free 账号只列免费模型」用的，只读、不影响选号。
+func (u *EntUsage) Plan() string {
+	if u == nil {
+		return ""
+	}
+	if len(u.Packs) == 0 {
+		return "free"
+	}
+	for _, p := range u.Packs {
+		d := strings.ToLower(strings.TrimSpace(p.DisplayDesc))
+		if strings.Contains(p.DisplayDesc, "免费") || strings.Contains(d, "free") {
+			continue
+		}
+		return "paid"
+	}
+	return "free"
+}
+
 // SumExpiringCredits 汇总**即将过期**的额度量（`within` 内到期的权益包金额之和）。
 //
 // 用途：选号时优先消耗快过期的额度，避免白白作废（参考实现的三因子之一）。
@@ -162,7 +187,7 @@ func randomNumericDeviceID() string {
 	if err := binary.Read(rand.Reader, binary.BigEndian, &n); err != nil {
 		n = uint64(time.Now().UnixNano())
 	}
-	return fmt.Sprintf("%016d", n%10000000000000000)
+	return fmt.Sprintf("%d", n%900000000000000+100000000000000)
 }
 
 func ugRequestBody(path string) []byte {
@@ -199,6 +224,7 @@ func (s *Store) postUGWithRetryDevCustom(ctx context.Context, path string, out a
 	s.mu.Lock()
 	cred := s.Cred
 	deviceID := s.DeviceID
+	machineID := s.MachineID
 	s.mu.Unlock()
 
 	host := strings.TrimRight(cred.Host, "/")
@@ -212,9 +238,8 @@ func (s *Store) postUGWithRetryDevCustom(ctx context.Context, path string, out a
 
 	devID := overrideDevID
 	if devID == "" {
-		devID = deviceID
-	}
-	if !isNumericDeviceID(devID) {
+		devID = resolveChatDeviceID(deviceID, machineID, cred.UserID)
+	} else if !isNumericDeviceID(devID) {
 		devID = randomNumericDeviceID()
 	}
 
@@ -228,8 +253,11 @@ func (s *Store) postUGWithRetryDevCustom(ctx context.Context, path string, out a
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Cloud-IDE-JWT "+cred.Token)
-	// 注意：UG 接口的 x-device-id 是**数字设备 ID**，不是 chat 用的 sha256 派生值。
+	// 注意：x-device-id 必须为纯数字设备 ID，并补齐客户端设备版本头以匹配官方 main.js。
 	req.Header.Set("x-device-id", devID)
+	req.Header.Set("x-device-type", "windows")
+	req.Header.Set("x-os-version", "Windows 10")
+	req.Header.Set("x-app-version", appVersion)
 	// 与 chat 保持一致的 UA：上游按 UA 做机器人识别，Go 默认 UA 会被拦。
 	req.Header.Set("User-Agent", defaultUserAgent)
 

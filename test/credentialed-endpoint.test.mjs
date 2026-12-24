@@ -1,7 +1,7 @@
 /**
  * 自带凭据路由（`credentialed: true`）的回归测试。
  *
- * 这是「插件不依赖 officeace2api」的核心保证：
+ * 这是「插件不依赖上游常驻进程」的核心保证：
  *  1. 账号存储里有 { baseUrl, authorization } 时，请求打到**凭据里的 baseUrl**，
  *     并且 Authorization **原样透传**（不是 `Bearer apiKey`）；
  *  2. 账号存储为空时，回落到配置里的 upstream/apiKey —— 老部署零回归；
@@ -85,7 +85,7 @@ const BEARER = { Authorization: 'Bearer test', 'Content-Type': 'application/json
     }),
     routes: [
       {
-        id: 'officeace',
+        id: 'credtest',
         default: true,
         credentialed: true,
         upstream: 'http://127.0.0.1:' + fallback.port + '/v1',
@@ -134,7 +134,7 @@ const BEARER = { Authorization: 'Bearer test', 'Content-Type': 'application/json
     getCredential: async () => undefined,
     routes: [
       {
-        id: 'officeace',
+        id: 'credtest',
         default: true,
         credentialed: true,
         upstream: 'http://127.0.0.1:' + fallback.port + '/v1',

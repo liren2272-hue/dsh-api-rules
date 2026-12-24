@@ -4,12 +4,8 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -44,18 +40,12 @@ type webAuth struct {
 
 	mu       sync.Mutex
 	sessions map[string]time.Time // token → 过期时刻
-
-	// sessionFilePath 非"空"时，会话在新增/删除后写盘、构造时读回，
-	// 让控制台登录态在网关重启后依然有效（持久化而非重启即失效）。
-	sessionFilePath string
 }
 
 // webSessionTTL 控制台登录态有效期。
 //
 // 取 12 小时：覆盖一个工作日的使用，又不至于让一次登录永久有效。
-// Local single-operator panel: a month-long session reads as "remember me" so
-// the operator is not re-prompted after every gateway restart.
-const webSessionTTL = 30 * 24 * time.Hour
+const webSessionTTL = 12 * time.Hour
 
 // MinPasswordLen 是控制台密码的最短长度。
 //
@@ -66,52 +56,6 @@ const MinPasswordLen = 6
 
 func newWebAuth(password string) *webAuth {
 	return &webAuth{password: strings.TrimSpace(password), sessions: map[string]time.Time{}}
-}
-
-// initSessionsStore 让会话在 dataDir 下持久化（sessions.json）。
-//
-// 控制台登录态原本只存进程内 map，网关每次重启都会掉登录、逼着用户重输密码。
-// 现在把 token→过期时刻落盘：构造时读回未过期的会话，新增/删除会话时写盘。
-// 持久化失败只记日志不阻断登录（内存 map 仍是权威，写盘是锦上添花）。
-func (w *webAuth) initSessionsStore(dataDir string) {
-	if dataDir == "" {
-		return
-	}
-	w.sessionFilePath = filepath.Join(dataDir, "sessions.json")
-	w.loadSessionsLocked()
-}
-
-// loadSessionsLocked 读回会话文件，跳过已过期条目。调用方无需持有 mu。
-func (w *webAuth) loadSessionsLocked() {
-	raw, err := os.ReadFile(w.sessionFilePath)
-	if err != nil {
-		return // 首次运行或不可读：按空会话表启动
-	}
-	var stored map[string]time.Time
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		log.Printf("WARN: 控制台会话文件解析失败（忽略，按空会话表启动）: %v", err)
-		return
-	}
-	now := time.Now()
-	for token, exp := range stored {
-		if now.Before(exp) {
-			w.sessions[token] = exp
-		}
-	}
-}
-
-// persistSessionsLocked 把当前会话表写盘。调用方需持有 mu。
-func (w *webAuth) persistSessionsLocked() {
-	if w.sessionFilePath == "" {
-		return
-	}
-	raw, err := json.Marshal(w.sessions)
-	if err != nil {
-		return
-	}
-	if err := os.WriteFile(w.sessionFilePath, raw, 0o600); err != nil {
-		log.Printf("WARN: 写控制台会话文件失败（登录态可能不跨重启保留）: %v", err)
-	}
 }
 
 // ValidatePassword 校验密码是否符合要求（供配置校验与将来的改密端点用）。
@@ -159,7 +103,6 @@ func (w *webAuth) NewSession() string {
 	defer w.mu.Unlock()
 	w.reapLocked()
 	w.sessions[token] = time.Now().Add(webSessionTTL)
-	w.persistSessionsLocked()
 	return token
 }
 
@@ -179,7 +122,6 @@ func (w *webAuth) ValidSession(token string) bool {
 	}
 	if time.Now().After(until) {
 		delete(w.sessions, token)
-		w.persistSessionsLocked()
 		return false
 	}
 	return true
@@ -193,7 +135,6 @@ func (w *webAuth) DropSession(token string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.sessions, token)
-	w.persistSessionsLocked()
 }
 
 // reapLocked 惰性清理过期会话（不另起 goroutine）。

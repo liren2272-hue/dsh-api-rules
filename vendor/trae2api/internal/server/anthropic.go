@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"trae2api/internal/realm"
@@ -144,10 +145,36 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if caller != nil && caller.Role != usermgr.RoleAdmin {
 		owners = []string{"", caller.Username, caller.ID}
 	}
+	if sec, msg, blocked := s.ipShieldBlocked(ch); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		st.markFailed()
+		writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", msg)
+		return
+	}
+
 	tried := map[string]bool{}
+	realmRateCount := map[string]int{}
+	blockedRealms := map[string]bool{}
 
 	var lastErr error
-	for attempt := 0; attempt < s.maxRotate; attempt++ {
+	maxAttempts := s.effectiveMaxRotate()
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if blockedRealms[realmKey] {
+			if !s.canFailoverToOtherRealm(realmKey, bareModel, tried, blockedRealms) {
+				break
+			}
+			if alt, ok := s.otherRealmChannel(realmKey); ok && alt != nil {
+				ch = alt
+				realmKey = alt.Realm
+				st.setRealm(realmKey)
+				cost = s.modelCreditCost(ch, bareModel)
+				st.setCredits(cost)
+			}
+		}
+		if attempt > 0 && s.wafIP != nil && s.wafIP.Active(time.Now()) && !ch.HasDedicatedProxy() && !s.canFailoverToOtherRealm(realmKey, bareModel, tried, blockedRealms) {
+			s.logf("WARN: WAF/IP 保护闸激活中，终止本轮轮转（已试 %d 个账号，不再放大请求量）", attempt)
+			break
+		}
 		var newCh *Channel
 		var newRealm string
 		acct, newCh, newRealm := s.pickAccountWithFailover(r.Context(), ch, realmKey, bareModel, owners, tried)
@@ -182,9 +209,15 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		s.pool.Release(acct.UID)
 		if runErr == nil {
 			s.pool.NoteSuccess(acct.UID)
+			if s.wafIP != nil {
+				s.wafIP.NoteClean()
+			}
 			return
 		}
 		lastErr = runErr
+		if s.recordIPBlock(acct, realmKey, runErr, realmRateCount) {
+			blockedRealms[realmKey] = true
+		}
 		s.noteFailure(ch, acct, bareModel, runErr)
 		if errors.Is(runErr, errAlreadyStreaming) {
 			st.markFailed()
@@ -194,7 +227,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 
 	st.markFailed()
 	if lastErr != nil {
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", lastErr.Error())
+		writeAnthropicTraeError(w, lastErr)
 		return
 	}
 	writeAnthropicError(w, http.StatusServiceUnavailable, "api_error", "没有可用账号")
@@ -492,6 +525,7 @@ func (s *Server) runAnthropicStream(w http.ResponseWriter, ctx context.Context, 
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errType, msg string) {
+	setRetryAfterIfNeeded(w, status)
 	writeJSON(w, status, map[string]any{
 		"type": "error",
 		"error": map[string]any{
@@ -499,4 +533,29 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, msg string)
 			"message": msg,
 		},
 	})
+}
+
+func writeAnthropicTraeError(w http.ResponseWriter, err error) {
+	var ue *traectl.UpstreamError
+	if errors.As(err, &ue) {
+		switch {
+		case ue.Status == http.StatusUnauthorized:
+			writeAnthropicError(w, http.StatusUnauthorized, "authentication_error",
+				"Trae 凭证失效：请在 Trae 客户端重新登录（网关会自动读取新凭据）")
+		case ue.UpstreamCode() == 4011 || ue.Status == http.StatusTooManyRequests:
+			writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", upstream4011Message)
+		case ue.Status >= 500:
+			writeAnthropicError(w, http.StatusBadGateway, "api_error", ue.Error())
+		default:
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", ue.Error())
+		}
+		return
+	}
+	var re *traectl.RefreshError
+	if errors.As(err, &re) {
+		writeAnthropicError(w, http.StatusUnauthorized, "authentication_error",
+			"Trae token 续期失败：请重新授权或登录客户端（"+re.Error()+"）")
+		return
+	}
+	writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
 }

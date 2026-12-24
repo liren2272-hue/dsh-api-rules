@@ -252,3 +252,42 @@ test('落盘文件被手工改坏时 readGatewayIp 返回 undefined 而不是抛
   writeFileSync(join(workDir, 'gateway-ip.txt'), 'not-an-ip\n', 'utf8');
   assert.equal(readGatewayIp(workDir), undefined);
 });
+
+// 2026-12-24 回归：openconnect 被网关踢下线后 vpnState 仍停在 up，
+// throttle 只看内存标志就不再自动拨号。存活核验必须能识别假 up 并复位。
+test('verifyUpOrReset：隧道存活时放行，不做复位或停进程', async () => {
+  const { verifyUpOrReset } = await import('../lib/rules/tongji.mjs');
+  let probed = 0;
+  let stopped = 0;
+  const ok = await verifyUpOrReset({
+    state: 'up',
+    probe: async () => { probed += 1; return { ok: true, host: '10.67.0.251' }; },
+    stop: async () => { stopped += 1; },
+  });
+  assert.equal(ok, true);
+  assert.equal(probed, 1);
+  assert.equal(stopped, 0);
+});
+
+test('verifyUpOrReset：state 为 up 但隧道已死时复位状态并停残留进程', async () => {
+  const { verifyUpOrReset, tongjiVpnStatus } = await import('../lib/rules/tongji.mjs');
+  const stopped = [];
+  const ok = await verifyUpOrReset({
+    state: 'up',
+    probe: async () => ({ ok: false, reason: 'timeout' }),
+    stop: async (reason) => { stopped.push(reason); },
+  });
+  assert.equal(ok, false, '隧道已死不能返回存活');
+  assert.deepEqual(stopped, ['tunnel lost while state up'], '应清理残留 openconnect，避免双隧道抢路由');
+  const status = tongjiVpnStatus();
+  assert.equal(status.state, 'down', '内存假 up 必须复位，后续 throttle 才会走重拨');
+  assert.equal(status.lastResult?.reason, 'tunnel_lost');
+});
+
+test('verifyUpOrReset：本来就不是 up 时不做探测', async () => {
+  const { verifyUpOrReset } = await import('../lib/rules/tongji.mjs');
+  let probed = 0;
+  const ok = await verifyUpOrReset({ state: 'down', probe: async () => { probed += 1; return { ok: true }; } });
+  assert.equal(ok, false);
+  assert.equal(probed, 0);
+});

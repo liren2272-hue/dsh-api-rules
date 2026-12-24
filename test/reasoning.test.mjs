@@ -18,7 +18,7 @@ import {
   applyReasoningEffort,
 } from '../lib/rules/reasoning.mjs'
 import { raccoonRules } from '../lib/rules/raccoon.mjs'
-import { officeaceRules } from '../lib/rules/officeace.mjs'
+import { genericRules } from '../lib/rules/generic.mjs'
 import { codeartsRules } from '../lib/rules/codearts.mjs'
 import { clineRules } from '../lib/rules/cline.mjs'
 
@@ -69,14 +69,14 @@ equal('raccoon 未知值原样', translateEffort('raccoon', 'xhigh', 'raccoon/sn
 // ---- 3. applyReasoningEffort ----
 {
   const body = {}
-  equal('无档位时返回 null', applyReasoningEffort('officeace', 'm', body, []), null)
+  equal('无档位时返回 null', applyReasoningEffort('codearts', 'm', body, []), null)
   equal('无档位时 body 不变', JSON.stringify(body), '{}')
 }
 {
   const body = { reasoning_effort: 'high' }
   const notes = []
-  equal('officeace high 原样返回', applyReasoningEffort('officeace', 'm', body, notes), 'high')
-  equal('officeace 无变化不记 note', notes.length, 0)
+  equal('codearts high 原样返回', applyReasoningEffort('codearts', 'm', body, notes), 'high')
+  equal('codearts 无变化不记 note', notes.length, 0)
 }
 {
   const body = { reasoning_effort: 'medium' }
@@ -89,7 +89,7 @@ equal('raccoon 未知值原样', translateEffort('raccoon', 'xhigh', 'raccoon/sn
   // 对象形式必须提前搬成扁平字段，否则随后被删 reasoning 时一起丢掉。
   const body = { reasoning: { effort: 'high' } }
   const notes = []
-  equal('reasoning 对象形式也能读到', applyReasoningEffort('officeace', 'm', body, notes), 'high')
+  equal('reasoning 对象形式也能读到', applyReasoningEffort('codearts', 'm', body, notes), 'high')
   equal('reasoning 对象形式搬成扁平字段', body['reasoning_effort'], 'high')
   equal('reasoning 对象形式无变化不记 note', notes.length, 0)
 }
@@ -108,14 +108,14 @@ equal('raccoon 未知值原样', translateEffort('raccoon', 'xhigh', 'raccoon/sn
 }
 {
   const body = { messages: [], reasoning_effort: 'high' }
-  const out = officeaceRules.normalizeRequest({ body, model: 'officeace/deepseek-v4.1-flash' })
-  equal('officeace 包保留 reasoning_effort', out.body['reasoning_effort'], 'high')
+  const out = genericRules.normalizeRequest({ body, model: 'generic/model' })
+  equal('generic 包保留 reasoning_effort', out.body['reasoning_effort'], 'high')
 }
 {
   const body = { messages: [], reasoning: { effort: 'high' } }
-  const out = officeaceRules.normalizeRequest({ body, model: 'officeace/deepseek-v4.1-flash' })
-  equal('officeace 包把 reasoning.effort 搬平', out.body['reasoning_effort'], 'high')
-  check('officeace 包删掉了 reasoning', !('reasoning' in out.body))
+  const out = genericRules.normalizeRequest({ body, model: 'generic/model' })
+  equal('generic 包把 reasoning.effort 搬平', out.body['reasoning_effort'], 'high')
+  check('generic 包删掉了 reasoning', !('reasoning' in out.body))
 }
 {
   const body = { messages: [], reasoning_effort: 'xhigh' }

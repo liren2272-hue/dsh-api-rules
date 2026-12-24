@@ -30,14 +30,6 @@ const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhi
 
 // 本机实测（2026-11-06 探针 + 华为 MaaS 文档）。上游接受 none 的模型也不声明它：nnone 不是
 // pi-ai 档位名，只有声明 off 才能表达，而声明 off 会让所有默认请求都带上 reasoning_effort。
-//   officeace/deepseek-v4-flash            -> [low, medium, high, xhigh, max]（不接受 none）
-//   officeace/deepseek-v4-flash-0731       -> [low, medium, high, xhigh, max]（上游接受 none）
-//   officeace/deepseek-v4.1-flash          -> [low, medium, high, xhigh, max]（上游接受 none）
-//   officeace/deepseek-v4.1-flash-0930     -> [low, medium, high, xhigh, max]（上游接受 none）
-//   officeace/glm-5.1                      -> [low, medium, high, xhigh, max]（不接受 none）
-//   officeace/glm-5.2                      -> [minimal, low, medium, high, xhigh, max]（上游接受 none/minimal）
-//   officeace/kimi-k2.6                    -> [low, medium, high, xhigh, max]（不接受 none）
-//   officeace/glm-5.3-flash                -> [low, high, max]（实测 400：始终思考，不支持关闭）
 //   codearts/GLM-5.2                       -> [minimal, low, medium, high, xhigh, max]
 //   codearts/glm-5.3                       -> [low, high, max]
 //   codearts/deepseek-v4.1-flash           -> [low, medium, high, xhigh, max]
@@ -71,42 +63,28 @@ const EXPECTED = new Map([
   ['codearts/glm-5.2-sft-harmony', ['low', 'medium', 'high', 'xhigh', 'max']],
   ['codearts/openpangu-2.0-pro', ['low', 'medium', 'high', 'xhigh', 'max']],
   ['codearts/openpangu-2.0-flash', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/deepseek-v4-flash', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/deepseek-v4-flash-0731', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/deepseek-v4.1-flash', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/deepseek-v4.1-flash-0930', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/glm-5.1', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/glm-5.2', ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/kimi-k2.6', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/glm-5.3-flash', ['low', 'high', 'max']],
-  // 2026-11-08 实测经 8788 officeace 路由：下列 4 个全部 low/medium/high/xhigh/max = 200。
-  ['officeace/deepseek-v4.1-flash-1017', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/glm-5.3', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/kimi-k3', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/qwen3-30b-a3b', ['low', 'medium', 'high', 'xhigh', 'max']],
-  ['officeace/qwen3-32b', ['low', 'medium', 'high', 'xhigh', 'max']],
   // Auto / Efficient / Fast 无思考配置，不声明 reasoningEfforts（选择器不出现档位菜单）。
   ['cline/cline-free/nemotron-3.5-super-vl', ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
   ['cline/cline-free/solar-mini4', ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
   ['cline/nvidia/nemotron-3.5-lightning-free', ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
+  ['raccoon/raccoon/raccoon-090dd3', ['low', 'medium', 'high']],
   ['raccoon/raccoon/raccoon-19b265', ['low', 'medium', 'high']],
   ['raccoon/raccoon/raccoon-405a1c', ['low', 'medium', 'high']],
-  ['raccoon/raccoon/raccoon-8c4485', ['low', 'medium', 'high']],
   ['raccoon/raccoon/sn-deepseek-v4-1-flash-1017', ['low', 'medium', 'high']],
+  ['raccoon/raccoon/sn-deepseek-v4-1-flash-1214', ['low', 'medium', 'high']],
   ['raccoon/raccoon/sn-glm-5-3', ['low', 'medium', 'high']],
   ['raccoon/raccoon/sn-glm-5-3-flash', ['low', 'medium', 'high']],
-  ['raccoon/raccoon/sn-kimi-k3', ['low', 'medium', 'high']],
-  ['raccoon/raccoon/sn-sensenova-6-8-flash', ['low', 'medium', 'high']],
+  ['raccoon/raccoon/sn-kimi-k3-1-pro', ['low', 'medium', 'high']],
+  ['raccoon/raccoon/sn-minimax-m4', ['low', 'medium', 'high']],
+  ['raccoon/raccoon/sn-qwen4-max', ['low', 'medium', 'high']],
   ['raccoon/raccoon/sn-sensenova-6-8-flash-lite', ['low', 'medium', 'high']],
-  ['raccoon/raccoon/raccoon-090dd3', ['low', 'medium', 'high']],
+  ['raccoon/raccoon/sn-sensenova-6-9-flash', ['low', 'medium', 'high']],
 ])
 
 // 明确不声明的模型（探针实测网关剥离 / 上游忽略 / 无访问 / 动态路由）。
 // 这是「故意不声明」的白名单：凡在 pi-ai 段里出现、但不该有 reasoningEfforts 的模型都必须列在这里，
 // 否则末尾的全覆盖校验会失败——逼着新增模型时显式决定「声明 or 故意不声明」，而不是漏掉。
 const FORBIDDEN = [
-  // officeace：经 8788 路由实测 404（网关不转发 / 上游不提供），无强度档可言。
-  'officeace/glm-5.2-zx', 'officeace/glm-5.3-zx',
   // minimax2api/minimax-agent：网关里它没有 modelSelection 条目（既非 forced_on 也非
   // switchable，见 lib/rules/minimax2api.mjs:29-38），thinking 入参对它无意义，
   // 所以 cordis.patch.yml 不给它声明 reasoningEfforts；列在这里把「故意不声明」固化下来。
