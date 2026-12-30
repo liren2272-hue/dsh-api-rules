@@ -1,5 +1,17 @@
 # 更新日志
 
+## 1.2.0 — 2026-12-30
+
+### 新增：OpenConnect v9.21 全捆绑进插件，VPN 拨号不再依赖系统安装的 OpenConnect
+
+- 新增 `vendor/openconnect/`：内置 OpenConnect v9.21（MinGW64 GnuTLS 构建）及全部运行库（`openconnect.exe`、`libopenconnect-5.dll`、`libgnutls-30.dll`、`libxml2-2.dll`、`libstoken-1.dll`、`liblz4.dll` 等 18 个文件）、官方 `vpnc-script-win.js`、`wintun.dll` 0.14.1，另附 `COPYING.LGPL`、`COPYING.vpnc-script` 与来源说明 `README.txt`。`wintun.dll` 内嵌 Wintun 驱动（`wintun.sys`），首次提权连接时由 `WintunCreateAdapter` 自动安装，无需单独安装驱动。
+- `lib/tongji-vpn.mjs`：新增导出 `BUNDLED_OPENCONNECT_DIR`；`OPENCONNECT_CANDIDATES` 首项改为内置 `vendor/openconnect/openconnect.exe`，系统安装路径（Program Files）仅作回退。
+- `lib/vpnc-script-split.js`：官方脚本路径改为相对本脚本定位 `../vendor/openconnect/vpnc-script-win.js`，找不到再回退系统安装路径。
+- `lib/rules/tongji.mjs`：`openconnect_missing` 文案改为提示内置文件缺失、重新拷贝/安装插件后重试。
+- `.gitignore`：放行 `vendor/openconnect/` 下的 exe/dll 入库（其余 vendor 忽略规则不变）。
+- `同济VPN-使用说明.md`：更新为全捆绑后的路径、wintun 驱动说明与排障表。
+- 验证：`vendor/openconnect/openconnect.exe --version` = v9.21（GnuTLS 3.8.11，protocols 含 array）；`node --test test/tongji-vpn.test.mjs test/tongji-vpn-route.test.mjs test/index-fileurl-import.test.mjs` 21/21 通过；`node --check` 改动源码全部通过；`findOpenconnect()` 返回内置路径、`preflight` ok。
+
 ## 1.1.0 — 2026-12-24
 
 ### 修复：同济 VPN 隧道被网关踢下线后插件状态机卡在 up，不再自动重拨

@@ -16,8 +16,8 @@ password=                 ← 只填这一行
 
 | 组件 | 状态 |
 | --- | --- |
-| openconnect v9.12 | 已装在 `C:\Program Files\OpenConnect\` |
-| wintun 驱动 | 随安装器一起装好（`C:\Program Files\OpenConnect\wintun.dll`） |
+| openconnect v9.21 | 已全捆绑进插件 `vendor/openconnect/`（exe + 全部 DLL + 脚本，不再依赖系统安装） |
+| wintun 驱动 | 随 `vendor/openconnect/wintun.dll` 自带（内嵌 wintun.sys，首次提权拨号时自动安装，一次 UAC） |
 | 协议 | `--protocol=array`（Array Networks AG，已实测打通到 `_AN_msgID` 阶段） |
 | 插件接线 | `lib/tongji-vpn.mjs` + `lib/rules/tongji.mjs` 的 `throttle` 钩子 |
 
@@ -56,7 +56,7 @@ NODE=/c/Users/15940/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/
 configExists      true
 username          你的学工号
 passwordFilled    false          ← 填了就变 true
-openconnect       C:/Program Files/OpenConnect/openconnect.exe
+openconnect       <插件目录>\vendor\openconnect\openconnect.exe
 tunnelReachable   {"ok":false,"reason":"timeout"}
 intranet          {"ok":false,"reason":"network_blocked","status":403}
 verdict           不在内网
@@ -94,7 +94,7 @@ verdict           不在内网
 | --- | --- | --- |
 | `missing_password` | env 文件 password 空着 | 填上 |
 | `bad_credential` | 网关返回 `_AN_msgID=215` | 密码错了，改 env 文件 |
-| `openconnect_missing` | 没装 | 重装 openconnect |
+| `openconnect_missing` | 内置 `vendor/openconnect/openconnect.exe` 缺失（文件被删/插件目录没拷全） | 重新拷贝/安装插件 |
 | `tunnel_not_ready_timeout` | 拨号成功但内网地址连不通 | 看 `%TEMP%\tongji-vpn\openconnect.log` |
 | `openconnect_exited` | 进程启动即退出 | 同上，日志里有原因 |
 | 一直弹 UAC | 上一次授权被拒 | 点「是」，或手动跑 `connect` |
@@ -102,7 +102,7 @@ verdict           不在内网
 ## 对网络的影响：只走同济，不再全局代理
 
 一开始拨号后是**全局**的——所有网站、所有 DNS 都从校园网出口走。原因在 openconnect
-自带的 `C:\Program Files\OpenConnect\vpnc-script-win.js`：同济 AG 不推
+内置的 `vendor/openconnect/vpnc-script-win.js`（v9.21 原版脚本）：同济 AG 不推
 `CISCO_SPLIT_INC`，脚本就落进兜底分支，给隧道加一条 `0.0.0.0/0` metric 1 的默认
 路由（InterfaceMetric 5 压过 WLAN 的 55），顺手把系统 DNS 也改成校园 DNS。
 

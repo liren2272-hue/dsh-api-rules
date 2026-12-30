@@ -53,3 +53,8 @@ vendor/qoder2api/secrets/
 vendor/trae2api/target/
 vendor/trae2api/data/
 vendor/trae2api/*.exe
+
+# 内置 openconnect（全捆绑）：exe 与 DLL 必须随插件入库（新克隆的插件不能缺文件）。
+!vendor/openconnect/
+!vendor/openconnect/*.exe
+!vendor/openconnect/*.dll
